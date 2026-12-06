@@ -737,9 +737,8 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     bool greedy = (temperature <= 1e-4f);
     // Split 1 token before trailing <think> so the saved KV snapshot matches Turn-2 (which strips <think>!)
     uint32_t total_prompt = (uint32_t)prompt_ids.size();
-    bool split_pre_think = (eff_prefix_cache && total_prompt > 64u && pos + 1u < total_prompt &&
-                            prompt_ids.back() == tok.think_start_id);
-    uint32_t main_end = split_pre_think ? (total_prompt - 1u) : total_prompt;
+    bool split_last_tok = (eff_prefix_cache && total_prompt > 64u && pos + 1u < total_prompt);
+    uint32_t main_end = split_last_tok ? (total_prompt - 1u) : total_prompt;
 
     // Build ordered KV checkpoint targets inside (pos, main_end]:
     //  1. Pinned checkpoint right before the first <|User|> token (caches system prompt + all tool schemas across users/chats!)
@@ -756,7 +755,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
                 found_first_user = true;
                 if (i <= pos) continue;
                 if (is_first) {
-                    if (i >= 256u && i + 16u < main_end) {
+                    if (i >= 256u && i + 1u < main_end) {
                         segs.push_back(PrefillSeg{i, true, true});
                         last_cp = i;
                     }
@@ -769,9 +768,9 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
             }
         }
     }
-    if (eff_prefix_cache && main_end > pos + 16u) {
+    if (eff_prefix_cache && main_end > pos + 1u) {
         uint32_t lcp = eng.find_longest_common_prefix(prompt_ids, main_end);
-        if (lcp >= pos + 256u && lcp + 16u < main_end) {
+        if (lcp >= pos + 256u && lcp + 1u < main_end) {
             segs.push_back(PrefillSeg{lcp, true, lcp >= 1024u});
         }
     }
@@ -1866,7 +1865,7 @@ int main(int argc, char** argv) {
         // Keep the 296 GB MTLResidencySet hot in AGX GPU page tables across idle gaps (>10s idle otherwise incurs a ~3.2s re-wire stall).
         std::thread([&]() {
             while (true) {
-                std::this_thread::sleep_for(std::chrono::seconds(4));
+                std::this_thread::sleep_for(std::chrono::milliseconds(750));
                 if (!infer_gate.try_lock()) continue;
                 @autoreleasepool {
                     id<MTLCommandBuffer> cb = [eng.mtl.queue commandBuffer];
@@ -1977,11 +1976,17 @@ int main(int argc, char** argv) {
                 }
 
                 if (hdr_block.rfind("POST /v1/chat/completions", 0) == 0) {
+                    auto t_req0 = std::chrono::steady_clock::now();
                     ChatReq creq = parse_chat_req(body);
                     std::string model_esc = json_escape(creq.model);
+                    auto t_wait0 = std::chrono::steady_clock::now();
                     GateGuard lk(infer_gate, creq.stream);
+                    double wait_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wait0).count();
+                    auto t_tok0 = std::chrono::steady_clock::now();
                     auto raw_ids = tok.encode_chat_v41(
                         creq.messages, creq.tool_schemas_json, creq.thinking, creq.reasoning_effort, encode_json_args_to_dsml);
+                    double tok_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tok0).count();
+                    (void)t_req0;
                     std::vector<int32_t> prompt_ids;
                     std::vector<ds41::EncodedImageSpan> image_spans;
                     std::string img_err;
@@ -2016,9 +2021,9 @@ int main(int argc, char** argv) {
                             st.completion_tokens / std::max(st.decode_s, 1e-6),
                             prefill_n, prompt_ms, st.completion_tokens, decode_ms);
                         send_all(cfd, ubuf);
-                        std::printf("[req] api=chat stream=1 prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
+                        std::printf("[req] api=chat stream=1 prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
                                     st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
-                                    st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
+                                    wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
                                     st.mtp_cycles, st.copy_cycles, st.m1_steps);
                         std::fflush(stdout);
                     } else {
@@ -2042,9 +2047,9 @@ int main(int argc, char** argv) {
                         std::string j = "{\"id\":\"ds41-metal\",\"object\":\"chat.completion\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"message\":" + msg_json + ",\"finish_reason\":\"" + st.finish_reason + "\"}]," + std::string(ubuf) + "}";
                         std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
                         send_all(cfd, resp);
-                        std::printf("[req] api=chat stream=0 prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
+                        std::printf("[req] api=chat stream=0 prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
                                     st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
-                                    st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
+                                    wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
                                     st.mtp_cycles, st.copy_cycles, st.m1_steps);
                         std::fflush(stdout);
                     }
