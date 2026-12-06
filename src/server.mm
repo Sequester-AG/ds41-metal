@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -462,12 +463,36 @@ static ChatReq parse_chat_req(const std::string& body) {
             for (const auto& s : v->arr) if (s.type == JsonVal::JSTR && !s.str.empty()) req.stop_seqs.push_back(s.str);
         }
     }
-    if (const auto* tools = root.get("tools")) {
-        if (tools->type == JsonVal::JARR) {
-            for (const auto& t : tools->arr) {
-                if (t.type == JsonVal::JOBJ) {
-                    const auto* fn = t.get("function");
-                    if (fn && fn->type == JsonVal::JOBJ) req.tool_schemas_json.push_back(fn->dump());
+    std::string forced_tool_name;
+    bool disable_tools = false;
+    if (const auto* tc = root.get("tool_choice")) {
+        if (tc->type == JsonVal::JSTR && tc->str == "none") {
+            disable_tools = true;
+        } else if (tc->type == JsonVal::JOBJ) {
+            if (const auto* fn = tc->get("function")) {
+                if (fn->type == JsonVal::JOBJ) {
+                    if (const auto* nm = fn->get("name")) forced_tool_name = nm->str_or();
+                }
+            }
+            if (forced_tool_name.empty()) {
+                if (const auto* nm = tc->get("name")) forced_tool_name = nm->str_or();
+            }
+        }
+    }
+    if (!disable_tools) {
+        if (const auto* tools = root.get("tools")) {
+            if (tools->type == JsonVal::JARR) {
+                for (const auto& t : tools->arr) {
+                    if (t.type == JsonVal::JOBJ) {
+                        const auto* fn = t.get("function");
+                        if (fn && fn->type == JsonVal::JOBJ) {
+                            if (!forced_tool_name.empty()) {
+                                const auto* nm = fn->get("name");
+                                if (!nm || nm->str_or() != forced_tool_name) continue;
+                            }
+                            req.tool_schemas_json.push_back(fn->dump());
+                        }
+                    }
                 }
             }
         }
@@ -502,6 +527,29 @@ static ChatReq parse_chat_req(const std::string& body) {
         }
     }
     return req;
+}
+
+static bool decode_chunked_body(const std::string& in, std::string& out) {
+    out.clear();
+    size_t pos = 0;
+    while (pos < in.size()) {
+        size_t crlf = in.find("\r\n", pos);
+        if (crlf == std::string::npos) return false;
+        std::string hex = in.substr(pos, crlf - pos);
+        size_t semi = hex.find(';');
+        if (semi != std::string::npos) hex.resize(semi);
+        char* endp = nullptr;
+        unsigned long long sz = std::strtoull(hex.c_str(), &endp, 16);
+        if (endp == hex.c_str()) return false;
+        pos = crlf + 2;
+        if (sz == 0) {
+            return in.find("\r\n", pos) != std::string::npos;
+        }
+        if (pos + (size_t)sz + 2 > in.size()) return false;
+        out.append(in, pos, (size_t)sz);
+        pos += (size_t)sz + 2;
+    }
+    return false;
 }
 
 static bool send_all(int fd, const std::string& data) {
@@ -1533,6 +1581,7 @@ int main(int argc, char** argv) {
         std::string host = "0.0.0.0";
         int port = 18088;
         std::string api_key;
+        std::vector<std::string> model_aliases;
         bool bench_mode = false;
         bool use_mtp = true;
 
@@ -1548,6 +1597,7 @@ int main(int argc, char** argv) {
                             "  --port <port>          Listen port (default: 18088)\n"
                             "  --api-key <key>        Optional Bearer API key\n"
                             "  --api-key-file <path>  Read Bearer API key from file\n"
+                            "  --model-alias <id>     Extra model ID advertised in /v1/models (repeatable)\n"
                             "  --max-seq-len <N>      Max context length (default: 131072)\n"
                             "  --num-layers <N>       Override layer count (default: 40)\n"
                             "  --no-mtp               Disable DSpark MTP speculative decoding\n"
@@ -1571,6 +1621,7 @@ int main(int argc, char** argv) {
             else if (a == "--max-seq-len" && i + 1 < argc) cfg.max_seq_len = (uint32_t)std::atoi(argv[++i]);
             else if (a == "--no-mtp") { use_mtp = false; cfg.load_mtp = false; }
             else if (a == "--no-ced") cfg.ced_prefill = false;
+            else if (a == "--model-alias" && i + 1 < argc) model_aliases.push_back(argv[++i]);
             else if (a == "--bench") bench_mode = true;
         }
         if (cfg.model_dir.empty()) {
@@ -1706,219 +1757,287 @@ int main(int argc, char** argv) {
                     cfg.max_seq_len, int(!api_key.empty()));
         std::fflush(stdout);
 
+        std::signal(SIGPIPE, SIG_IGN);
         std::mutex infer_mu;
         std::vector<StoredResponseState> resp_store;
         uint64_t resp_seq = 1;
+
+        auto build_models_json = [&]() {
+            std::string j = "{\"object\":\"list\",\"data\":[{\"id\":\"deepseek-v4.1-flash\",\"object\":\"model\",\"owned_by\":\"ds41-metal\",\"max_model_len\":" + std::to_string(cfg.max_seq_len) + "}";
+            for (const auto& alias : model_aliases) {
+                if (!alias.empty() && alias != "deepseek-v4.1-flash") {
+                    j += ",{\"id\":\"" + json_escape(alias) + "\",\"object\":\"model\",\"owned_by\":\"ds41-metal\",\"max_model_len\":" + std::to_string(cfg.max_seq_len) + "}";
+                }
+            }
+            j += "]}";
+            return j;
+        };
+
+        auto handle_client = [&](int cfd) {
+            @autoreleasepool {
+                int one = 1;
+                ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+                ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+                struct timeval rtv{};
+                rtv.tv_sec = 30;
+                rtv.tv_usec = 0;
+                ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+
+                std::string raw;
+                raw.reserve(65536);
+                char buf[65536];
+                size_t header_end = std::string::npos;
+                size_t content_len = 0;
+                bool is_chunked = false;
+                bool sent_continue = false;
+                std::string body;
+
+                while (true) {
+                    ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    raw.append(buf, (size_t)n);
+                    if (header_end == std::string::npos) {
+                        header_end = raw.find("\r\n\r\n");
+                        if (header_end != std::string::npos) {
+                            std::string hdrs = raw.substr(0, header_end);
+                            for (char& c : hdrs) if (c >= 'A' && c <= 'Z') c += 32;
+                            if (!sent_continue && hdrs.find("expect: 100-continue") != std::string::npos) {
+                                send_all(cfd, "HTTP/1.1 100 Continue\r\n\r\n");
+                                sent_continue = true;
+                            }
+                            if (hdrs.find("transfer-encoding:") != std::string::npos &&
+                                hdrs.find("chunked") != std::string::npos) {
+                                is_chunked = true;
+                            } else {
+                                size_t cl = hdrs.find("content-length:");
+                                if (cl != std::string::npos) content_len = std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10);
+                            }
+                        }
+                    }
+                    if (header_end != std::string::npos) {
+                        if (is_chunked) {
+                            if (decode_chunked_body(raw.substr(header_end + 4), body)) break;
+                        } else if (raw.size() >= header_end + 4 + content_len) {
+                            body = raw.substr(header_end + 4, content_len);
+                            break;
+                        }
+                    }
+                }
+                if (header_end == std::string::npos) { ::close(cfd); return; }
+                std::string hdr_block = raw.substr(0, header_end);
+                if (!is_chunked && body.empty() && content_len > 0 && raw.size() >= header_end + 4) {
+                    body = raw.substr(header_end + 4, std::min(content_len, raw.size() - (header_end + 4)));
+                }
+
+                if (hdr_block.rfind("OPTIONS ", 0) == 0) {
+                    send_all(cfd, "HTTP/1.1 204 No Content\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: 0\r\n\r\n");
+                    ::close(cfd);
+                    return;
+                }
+                if (hdr_block.rfind("GET /health", 0) == 0) {
+                    send_all(cfd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}");
+                    ::close(cfd);
+                    return;
+                }
+
+                if (!api_key.empty() && hdr_block.find("Bearer " + api_key) == std::string::npos) {
+                    send_all(cfd, "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"error\":\"invalid api key\"}");
+                    ::close(cfd);
+                    return;
+                }
+
+                if (hdr_block.rfind("GET /v1/models", 0) == 0) {
+                    std::string j = build_models_json();
+                    std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
+                    send_all(cfd, resp);
+                    ::close(cfd);
+                    return;
+                }
+
+                if (hdr_block.rfind("POST /v1/chat/completions", 0) == 0) {
+                    ChatReq creq = parse_chat_req(body);
+                    std::string model_esc = json_escape(creq.model);
+                    std::lock_guard<std::mutex> lk(infer_mu);
+                    auto raw_ids = tok.encode_chat_v41(
+                        creq.messages, creq.tool_schemas_json, creq.thinking, creq.reasoning_effort, encode_json_args_to_dsml);
+                    std::vector<int32_t> prompt_ids;
+                    std::vector<ds41::EncodedImageSpan> image_spans;
+                    std::string img_err;
+                    if (!prepare_multimodal_prompt(eng, raw_ids, creq.image_urls, prompt_ids, image_spans, img_err)) {
+                        std::string ej = "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}";
+                        send_all(cfd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(ej.size()) + "\r\n\r\n" + ej);
+                        ::close(cfd);
+                        return;
+                    }
+
+                    if (creq.stream) {
+                        send_all(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+                        auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs,
+                            [&](const std::string& piece, bool is_reasoning) {
+                                std::string field = is_reasoning ? "reasoning_content" : "content";
+                                std::string ev = "data: {\"id\":\"ds41-metal\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n";
+                                send_all(cfd, ev);
+                            }, &image_spans);
+                        if (!st.tool_calls.empty()) {
+                            std::string tc_ev = "data: {\"id\":\"ds41-metal\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":" + build_tool_calls_json(st.tool_calls, true) + "},\"finish_reason\":null}]}\n\n";
+                            send_all(cfd, tc_ev);
+                        }
+                        int prefill_n = std::max(0, st.prompt_tokens - st.cached_tokens);
+                        double prompt_ms = std::max(0.01, st.prefill_s * 1000.0);
+                        double decode_ms = std::max(0.01, st.decode_s * 1000.0);
+                        char ubuf[1024];
+                        std::snprintf(ubuf, sizeof(ubuf),
+                            "data: {\"id\":\"ds41-metal\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d},\"prompt_eval_duration\":%.3f,\"generation_duration\":%.3f,\"prompt_tokens_per_second\":%.2f,\"generation_tokens_per_second\":%.2f},\"timings\":{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"predicted_n\":%d,\"predicted_ms\":%.2f}}\n\ndata: [DONE]\n\n",
+                            model_esc.c_str(), st.finish_reason.c_str(), st.prompt_tokens, st.completion_tokens, st.prompt_tokens + st.completion_tokens,
+                            st.cached_tokens, st.prefill_s, st.decode_s,
+                            prefill_n / std::max(st.prefill_s, 1e-6),
+                            st.completion_tokens / std::max(st.decode_s, 1e-6),
+                            prefill_n, prompt_ms, st.completion_tokens, decode_ms);
+                        send_all(cfd, ubuf);
+                        std::printf("[req] api=chat stream=1 prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
+                                    st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
+                                    st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
+                                    st.mtp_cycles, st.copy_cycles, st.m1_steps);
+                        std::fflush(stdout);
+                    } else {
+                        auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans);
+                        int prefill_n = std::max(0, st.prompt_tokens - st.cached_tokens);
+                        double prompt_ms = std::max(0.01, st.prefill_s * 1000.0);
+                        double decode_ms = std::max(0.01, st.decode_s * 1000.0);
+                        char ubuf[896];
+                        std::snprintf(ubuf, sizeof(ubuf),
+                            "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d},\"prompt_tokens_per_second\":%.2f,\"generation_tokens_per_second\":%.2f},\"timings\":{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"predicted_n\":%d,\"predicted_ms\":%.2f}",
+                            st.prompt_tokens, st.completion_tokens, st.prompt_tokens + st.completion_tokens, st.cached_tokens,
+                            prefill_n / std::max(st.prefill_s, 1e-6),
+                            st.completion_tokens / std::max(st.decode_s, 1e-6),
+                            prefill_n, prompt_ms, st.completion_tokens, decode_ms);
+                        std::string msg_json = "{\"role\":\"assistant\",\"content\":";
+                        if (st.content.empty() && !st.tool_calls.empty()) msg_json += "null";
+                        else msg_json += "\"" + json_escape(st.content) + "\"";
+                        if (!st.reasoning.empty()) msg_json += ",\"reasoning_content\":\"" + json_escape(st.reasoning) + "\"";
+                        if (!st.tool_calls.empty()) msg_json += ",\"tool_calls\":" + build_tool_calls_json(st.tool_calls, false);
+                        msg_json += "}";
+                        std::string j = "{\"id\":\"ds41-metal\",\"object\":\"chat.completion\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"message\":" + msg_json + ",\"finish_reason\":\"" + st.finish_reason + "\"}]," + std::string(ubuf) + "}";
+                        std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
+                        send_all(cfd, resp);
+                        std::printf("[req] api=chat stream=0 prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
+                                    st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
+                                    st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
+                                    st.mtp_cycles, st.copy_cycles, st.m1_steps);
+                        std::fflush(stdout);
+                    }
+                    ::close(cfd);
+                    return;
+                }
+
+                if (hdr_block.rfind("POST /v1/responses", 0) == 0) {
+                    std::lock_guard<std::mutex> lk(infer_mu);
+                    std::string prev_id;
+                    ChatReq creq = parse_responses_req(body, resp_store, prev_id);
+                    auto raw_ids = tok.encode_chat_v41(
+                        creq.messages, creq.tool_schemas_json, creq.thinking, creq.reasoning_effort, encode_json_args_to_dsml);
+                    std::vector<int32_t> prompt_ids;
+                    std::vector<ds41::EncodedImageSpan> image_spans;
+                    std::string img_err;
+                    if (!prepare_multimodal_prompt(eng, raw_ids, creq.image_urls, prompt_ids, image_spans, img_err)) {
+                        std::string ej = "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}";
+                        send_all(cfd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(ej.size()) + "\r\n\r\n" + ej);
+                        ::close(cfd);
+                        return;
+                    }
+
+                    std::string resp_id = "resp_" + std::to_string(resp_seq++);
+                    int64_t created_at = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    GenStats st;
+
+                    if (creq.stream) {
+                        send_all(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+                        std::string r_init = "{\"id\":\"" + resp_id + "\",\"object\":\"response\",\"created_at\":" + std::to_string(created_at) +
+                                             ",\"status\":\"in_progress\",\"model\":\"" + json_escape(creq.model) + "\",\"output\":[]}";
+                        send_all(cfd, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":" + r_init + "}\n\n");
+                        send_all(cfd, "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":" + r_init + "}\n\n");
+
+                        std::string msg_id = "msg_" + resp_id;
+                        std::string rsn_id = "rsn_" + resp_id;
+                        bool rsn_opened = false, msg_opened = false;
+                        int out_idx = 0, rsn_idx = -1, msg_idx = -1;
+
+                        st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs,
+                            [&](const std::string& piece, bool is_reasoning) {
+                                if (is_reasoning) {
+                                    if (!rsn_opened) {
+                                        rsn_opened = true; rsn_idx = out_idx++;
+                                        send_all(cfd, "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":" + std::to_string(rsn_idx) + ",\"item\":{\"id\":\"" + rsn_id + "\",\"type\":\"reasoning\",\"summary\":[]}}\n\n");
+                                    }
+                                    send_all(cfd, "event: response.reasoning_text.delta\ndata: {\"type\":\"response.reasoning_text.delta\",\"item_id\":\"" + rsn_id + "\",\"output_index\":" + std::to_string(rsn_idx) + ",\"content_index\":0,\"delta\":\"" + json_escape(piece) + "\"}\n\n");
+                                } else {
+                                    if (rsn_opened && msg_idx < 0) {
+                                        send_all(cfd, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":" + std::to_string(rsn_idx) + ",\"item\":{\"id\":\"" + rsn_id + "\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"" + json_escape(st.reasoning) + "\"}]}}\n\n");
+                                    }
+                                    if (!msg_opened) {
+                                        msg_opened = true; msg_idx = out_idx++;
+                                        send_all(cfd, "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":" + std::to_string(msg_idx) + ",\"item\":{\"id\":\"" + msg_id + "\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n");
+                                        send_all(cfd, "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"" + msg_id + "\",\"output_index\":" + std::to_string(msg_idx) + ",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n");
+                                    }
+                                    send_all(cfd, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"" + msg_id + "\",\"output_index\":" + std::to_string(msg_idx) + ",\"content_index\":0,\"delta\":\"" + json_escape(piece) + "\"}\n\n");
+                                }
+                            }, &image_spans);
+
+                        if (msg_opened) {
+                            send_all(cfd, "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"" + msg_id + "\",\"output_index\":" + std::to_string(msg_idx) + ",\"content_index\":0,\"text\":\"" + json_escape(st.content) + "\"}\n\n");
+                            send_all(cfd, "event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"item_id\":\"" + msg_id + "\",\"output_index\":" + std::to_string(msg_idx) + ",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"" + json_escape(st.content) + "\",\"annotations\":[]}}\n\n");
+                            send_all(cfd, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":" + std::to_string(msg_idx) + ",\"item\":{\"id\":\"" + msg_id + "\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" + json_escape(st.content) + "\",\"annotations\":[]}]}}\n\n");
+                        }
+                        for (size_t ti = 0; ti < st.tool_calls.size(); ++ti) {
+                            const auto& tc = st.tool_calls[ti];
+                            std::string fcid = "fc_" + resp_id + "_" + std::to_string(ti);
+                            std::string oi = std::to_string(out_idx++);
+                            send_all(cfd, "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":" + oi + ",\"item\":{\"id\":\"" + fcid + "\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"" + json_escape(tc.id) + "\",\"name\":\"" + json_escape(tc.name) + "\",\"arguments\":\"\"}}\n\n");
+                            send_all(cfd, "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"" + fcid + "\",\"output_index\":" + oi + ",\"delta\":\"" + json_escape(tc.arguments_json) + "\"}\n\n");
+                            send_all(cfd, "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"" + fcid + "\",\"output_index\":" + oi + ",\"arguments\":\"" + json_escape(tc.arguments_json) + "\"}\n\n");
+                            send_all(cfd, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":" + oi + ",\"item\":{\"id\":\"" + fcid + "\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"" + json_escape(tc.id) + "\",\"name\":\"" + json_escape(tc.name) + "\",\"arguments\":\"" + json_escape(tc.arguments_json) + "\"}}\n\n");
+                        }
+                        std::string full_j = build_responses_json(resp_id, created_at, creq.model, st);
+                        send_all(cfd, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + full_j + "}\n\n");
+                    } else {
+                        st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans);
+                        std::string j = build_responses_json(resp_id, created_at, creq.model, st);
+                        std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
+                        send_all(cfd, resp);
+                    }
+
+                    ds41::ChatMessage asst;
+                    asst.role = "assistant";
+                    asst.content = st.content;
+                    asst.reasoning_content = st.reasoning;
+                    asst.tool_calls = st.tool_calls;
+                    creq.messages.push_back(std::move(asst));
+                    if (resp_store.size() >= 64) resp_store.erase(resp_store.begin());
+                    resp_store.push_back(StoredResponseState{resp_id, std::move(creq.messages), std::move(creq.image_urls)});
+
+                    std::printf("[req] api=responses stream=%d prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
+                                int(creq.stream), st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
+                                st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
+                                st.mtp_cycles, st.copy_cycles, st.m1_steps);
+                    std::fflush(stdout);
+                    ::close(cfd);
+                    return;
+                }
+
+                send_all(cfd, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                ::close(cfd);
+            }
+        };
+
         while (true) {
             sockaddr_in cli{};
             socklen_t clen = sizeof(cli);
             int cfd = ::accept(sfd, (sockaddr*)&cli, &clen);
             if (cfd < 0) continue;
-            int one = 1;
-            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-            std::string raw;
-            raw.reserve(65536);
-            char buf[65536];
-            size_t header_end = std::string::npos;
-            size_t content_len = 0;
-            while (true) {
-                ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-                if (n <= 0) break;
-                raw.append(buf, (size_t)n);
-                if (header_end == std::string::npos) {
-                    header_end = raw.find("\r\n\r\n");
-                    if (header_end != std::string::npos) {
-                        std::string hdrs = raw.substr(0, header_end);
-                        for (char& c : hdrs) if (c >= 'A' && c <= 'Z') c += 32;
-                        size_t cl = hdrs.find("content-length:");
-                        if (cl != std::string::npos) content_len = std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10);
-                    }
-                }
-                if (header_end != std::string::npos && raw.size() >= header_end + 4 + content_len) break;
-            }
-            if (header_end == std::string::npos) { ::close(cfd); continue; }
-
-            std::string hdr_block = raw.substr(0, header_end);
-            std::string body = raw.substr(header_end + 4, content_len);
-
-            if (hdr_block.rfind("OPTIONS ", 0) == 0) {
-                send_all(cfd, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: 0\r\n\r\n");
-                ::close(cfd);
-                continue;
-            }
-            if (hdr_block.rfind("GET /health", 0) == 0) {
-                send_all(cfd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}");
-                ::close(cfd);
-                continue;
-            }
-
-            if (!api_key.empty() && hdr_block.find("Bearer " + api_key) == std::string::npos) {
-                send_all(cfd, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"error\":\"invalid api key\"}");
-                ::close(cfd);
-                continue;
-            }
-
-            if (hdr_block.rfind("GET /v1/models", 0) == 0) {
-                std::string j = "{\"object\":\"list\",\"data\":[{\"id\":\"deepseek-v4.1-flash\",\"object\":\"model\",\"owned_by\":\"ds41-metal\",\"max_model_len\":" + std::to_string(cfg.max_seq_len) + "}]}";
-                std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
-                send_all(cfd, resp);
-                ::close(cfd);
-                continue;
-            }
-
-            if (hdr_block.rfind("POST /v1/chat/completions", 0) == 0) {
-                ChatReq creq = parse_chat_req(body);
-                auto raw_ids = tok.encode_chat_v41(
-                    creq.messages, creq.tool_schemas_json, creq.thinking, creq.reasoning_effort, encode_json_args_to_dsml);
-                std::lock_guard<std::mutex> lk(infer_mu);
-                std::vector<int32_t> prompt_ids;
-                std::vector<ds41::EncodedImageSpan> image_spans;
-                std::string img_err;
-                if (!prepare_multimodal_prompt(eng, raw_ids, creq.image_urls, prompt_ids, image_spans, img_err)) {
-                    std::string ej = "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}";
-                    send_all(cfd, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(ej.size()) + "\r\n\r\n" + ej);
-                    ::close(cfd);
-                    continue;
-                }
-
-                if (creq.stream) {
-                    send_all(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-                    auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs,
-                        [&](const std::string& piece, bool is_reasoning) {
-                            std::string field = is_reasoning ? "reasoning_content" : "content";
-                            std::string ev = "data: {\"id\":\"ds41-metal\",\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n";
-                            send_all(cfd, ev);
-                        }, &image_spans);
-                    if (!st.tool_calls.empty()) {
-                        std::string tc_ev = "data: {\"id\":\"ds41-metal\",\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":" + build_tool_calls_json(st.tool_calls, true) + "},\"finish_reason\":null}]}\n\n";
-                        send_all(cfd, tc_ev);
-                    }
-                    char ubuf[768];
-                    std::snprintf(ubuf, sizeof(ubuf),
-                        "data: {\"id\":\"ds41-metal\",\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d},\"prompt_eval_duration\":%.3f,\"generation_duration\":%.3f,\"prompt_tokens_per_second\":%.2f,\"generation_tokens_per_second\":%.2f}}\n\ndata: [DONE]\n\n",
-                        st.finish_reason.c_str(), st.prompt_tokens, st.completion_tokens, st.prompt_tokens + st.completion_tokens,
-                        st.cached_tokens, st.prefill_s, st.decode_s,
-                        (st.prompt_tokens - st.cached_tokens) / std::max(st.prefill_s, 1e-6),
-                        st.completion_tokens / std::max(st.decode_s, 1e-6));
-                    send_all(cfd, ubuf);
-                    std::printf("[req] api=chat stream=1 prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
-                                st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
-                                st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
-                                st.mtp_cycles, st.copy_cycles, st.m1_steps);
-                    std::fflush(stdout);
-                } else {
-                    auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans);
-                    char ubuf[640];
-                    std::snprintf(ubuf, sizeof(ubuf),
-                        "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d},\"prompt_tokens_per_second\":%.2f,\"generation_tokens_per_second\":%.2f}",
-                        st.prompt_tokens, st.completion_tokens, st.prompt_tokens + st.completion_tokens, st.cached_tokens,
-                        (st.prompt_tokens - st.cached_tokens) / std::max(st.prefill_s, 1e-6),
-                        st.completion_tokens / std::max(st.decode_s, 1e-6));
-                    std::string msg_json = "{\"role\":\"assistant\",\"content\":";
-                    if (st.content.empty() && !st.tool_calls.empty()) msg_json += "null";
-                    else msg_json += "\"" + json_escape(st.content) + "\"";
-                    if (!st.reasoning.empty()) msg_json += ",\"reasoning_content\":\"" + json_escape(st.reasoning) + "\"";
-                    if (!st.tool_calls.empty()) msg_json += ",\"tool_calls\":" + build_tool_calls_json(st.tool_calls, false);
-                    msg_json += "}";
-                    std::string j = "{\"id\":\"ds41-metal\",\"object\":\"chat.completion\",\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"message\":" + msg_json + ",\"finish_reason\":\"" + st.finish_reason + "\"}]," + std::string(ubuf) + "}";
-                    std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
-                    send_all(cfd, resp);
-                    std::printf("[req] api=chat stream=0 prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
-                                st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
-                                st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
-                                st.mtp_cycles, st.copy_cycles, st.m1_steps);
-                    std::fflush(stdout);
-                }
-                ::close(cfd);
-                continue;
-            }
-
-            if (hdr_block.rfind("POST /v1/responses", 0) == 0) {
-                std::lock_guard<std::mutex> lk(infer_mu);
-                std::string prev_id;
-                ChatReq creq = parse_responses_req(body, resp_store, prev_id);
-                auto raw_ids = tok.encode_chat_v41(
-                    creq.messages, creq.tool_schemas_json, creq.thinking, creq.reasoning_effort, encode_json_args_to_dsml);
-                std::vector<int32_t> prompt_ids;
-                std::vector<ds41::EncodedImageSpan> image_spans;
-                std::string img_err;
-                if (!prepare_multimodal_prompt(eng, raw_ids, creq.image_urls, prompt_ids, image_spans, img_err)) {
-                    std::string ej = "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}";
-                    send_all(cfd, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(ej.size()) + "\r\n\r\n" + ej);
-                    ::close(cfd);
-                    continue;
-                }
-
-                int64_t created_at = std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count();
-                std::string resp_id = "resp_" + std::to_string(created_at) + "_" + std::to_string(resp_seq++);
-                GenStats st;
-
-                if (creq.stream) {
-                    send_all(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-                    std::string base_obj = "{\"id\":\"" + resp_id + "\",\"object\":\"response\",\"created_at\":" + std::to_string(created_at) + ",\"status\":\"in_progress\",\"model\":\"" + json_escape(creq.model) + "\",\"output\":[]}";
-                    send_all(cfd, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":" + base_obj + "}\n\n");
-                    send_all(cfd, "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":" + base_obj + "}\n\n");
-                    bool msg_started = false;
-                    int out_idx = 0;
-                    st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs,
-                        [&](const std::string& piece, bool is_reasoning) {
-                            if (is_reasoning) {
-                                send_all(cfd, "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_" + resp_id + "\",\"output_index\":0,\"summary_index\":0,\"delta\":\"" + json_escape(piece) + "\"}\n\n");
-                            } else {
-                                if (!msg_started) {
-                                    msg_started = true;
-                                    out_idx = st.reasoning.empty() ? 0 : 1;
-                                    send_all(cfd, "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":" + std::to_string(out_idx) + ",\"item\":{\"id\":\"msg_" + resp_id + "\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n");
-                                    send_all(cfd, "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_" + resp_id + "\",\"output_index\":" + std::to_string(out_idx) + ",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n");
-                                }
-                                send_all(cfd, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_" + resp_id + "\",\"output_index\":" + std::to_string(out_idx) + ",\"content_index\":0,\"delta\":\"" + json_escape(piece) + "\"}\n\n");
-                            }
-                        }, &image_spans);
-                    if (msg_started) {
-                        send_all(cfd, "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_" + resp_id + "\",\"output_index\":" + std::to_string(out_idx) + ",\"content_index\":0,\"text\":\"" + json_escape(st.content) + "\"}\n\n");
-                        send_all(cfd, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":" + std::to_string(out_idx) + ",\"item\":{\"id\":\"msg_" + resp_id + "\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" + json_escape(st.content) + "\",\"annotations\":[]}]}}\n\n");
-                    }
-                    int fc_base = (st.reasoning.empty() ? 0 : 1) + (msg_started ? 1 : 0);
-                    for (size_t i = 0; i < st.tool_calls.size(); ++i) {
-                        const auto& tc = st.tool_calls[i];
-                        std::string fcid = "fc_" + resp_id + "_" + std::to_string(i);
-                        std::string oi = std::to_string(fc_base + (int)i);
-                        send_all(cfd, "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":" + oi + ",\"item\":{\"id\":\"" + fcid + "\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"" + json_escape(tc.id) + "\",\"name\":\"" + json_escape(tc.name) + "\",\"arguments\":\"\"}}\n\n");
-                        send_all(cfd, "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"" + fcid + "\",\"output_index\":" + oi + ",\"delta\":\"" + json_escape(tc.arguments_json) + "\"}\n\n");
-                        send_all(cfd, "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"" + fcid + "\",\"output_index\":" + oi + ",\"arguments\":\"" + json_escape(tc.arguments_json) + "\"}\n\n");
-                        send_all(cfd, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":" + oi + ",\"item\":{\"id\":\"" + fcid + "\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"" + json_escape(tc.id) + "\",\"name\":\"" + json_escape(tc.name) + "\",\"arguments\":\"" + json_escape(tc.arguments_json) + "\"}}\n\n");
-                    }
-                    std::string full_j = build_responses_json(resp_id, created_at, creq.model, st);
-                    send_all(cfd, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + full_j + "}\n\n");
-                } else {
-                    st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans);
-                    std::string j = build_responses_json(resp_id, created_at, creq.model, st);
-                    std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
-                    send_all(cfd, resp);
-                }
-
-                ds41::ChatMessage asst;
-                asst.role = "assistant";
-                asst.content = st.content;
-                asst.reasoning_content = st.reasoning;
-                asst.tool_calls = st.tool_calls;
-                creq.messages.push_back(std::move(asst));
-                if (resp_store.size() >= 64) resp_store.erase(resp_store.begin());
-                resp_store.push_back(StoredResponseState{resp_id, std::move(creq.messages), std::move(creq.image_urls)});
-
-                std::printf("[req] api=responses stream=%d prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
-                            int(creq.stream), st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
-                            st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
-                            st.mtp_cycles, st.copy_cycles, st.m1_steps);
-                std::fflush(stdout);
-                ::close(cfd);
-                continue;
-            }
-
-            send_all(cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-            ::close(cfd);
+            std::thread(handle_client, cfd).detach();
         }
     }
     return 0;
