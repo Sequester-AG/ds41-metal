@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -1821,14 +1822,52 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
 
         std::signal(SIGPIPE, SIG_IGN);
-        std::mutex infer_mu;
+
+        // Two-level GPU priority gate: interactive streaming chat turns (high) always preempt queued
+        // background utility/vision calls (low), while keepalive uses non-blocking try_lock.
+        struct PriorityGate {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool busy = false;
+            int high_waiters = 0;
+
+            void lock(bool high) {
+                std::unique_lock<std::mutex> lk(mu);
+                if (high) {
+                    ++high_waiters;
+                    cv.wait(lk, [&]() { return !busy; });
+                    --high_waiters;
+                } else {
+                    cv.wait(lk, [&]() { return !busy && high_waiters == 0; });
+                }
+                busy = true;
+            }
+            bool try_lock() {
+                std::lock_guard<std::mutex> lk(mu);
+                if (busy || high_waiters > 0) return false;
+                busy = true;
+                return true;
+            }
+            void unlock() {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    busy = false;
+                }
+                cv.notify_all();
+            }
+        } infer_gate;
+
+        struct GateGuard {
+            PriorityGate& g;
+            GateGuard(PriorityGate& gate, bool high) : g(gate) { g.lock(high); }
+            ~GateGuard() { g.unlock(); }
+        };
 
         // Keep the 296 GB MTLResidencySet hot in AGX GPU page tables across idle gaps (>10s idle otherwise incurs a ~3.2s re-wire stall).
         std::thread([&]() {
             while (true) {
                 std::this_thread::sleep_for(std::chrono::seconds(4));
-                std::unique_lock<std::mutex> lk(infer_mu, std::try_to_lock);
-                if (!lk.owns_lock()) continue;
+                if (!infer_gate.try_lock()) continue;
                 @autoreleasepool {
                     id<MTLCommandBuffer> cb = [eng.mtl.queue commandBuffer];
                     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -1837,6 +1876,7 @@ int main(int argc, char** argv) {
                     [cb commit];
                     [cb waitUntilCompleted];
                 }
+                infer_gate.unlock();
             }
         }).detach();
         std::vector<StoredResponseState> resp_store;
@@ -1939,7 +1979,7 @@ int main(int argc, char** argv) {
                 if (hdr_block.rfind("POST /v1/chat/completions", 0) == 0) {
                     ChatReq creq = parse_chat_req(body);
                     std::string model_esc = json_escape(creq.model);
-                    std::lock_guard<std::mutex> lk(infer_mu);
+                    GateGuard lk(infer_gate, creq.stream);
                     auto raw_ids = tok.encode_chat_v41(
                         creq.messages, creq.tool_schemas_json, creq.thinking, creq.reasoning_effort, encode_json_args_to_dsml);
                     std::vector<int32_t> prompt_ids;
@@ -2013,7 +2053,9 @@ int main(int argc, char** argv) {
                 }
 
                 if (hdr_block.rfind("POST /v1/responses", 0) == 0) {
-                    std::lock_guard<std::mutex> lk(infer_mu);
+                    bool wants_stream = (body.find("\"stream\":true") != std::string::npos ||
+                                         body.find("\"stream\": true") != std::string::npos);
+                    GateGuard lk(infer_gate, wants_stream);
                     std::string prev_id;
                     ChatReq creq = parse_responses_req(body, resp_store, prev_id);
                     auto raw_ids = tok.encode_chat_v41(
