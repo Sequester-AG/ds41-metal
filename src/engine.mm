@@ -2041,7 +2041,7 @@ int32_t DS41Engine::sample_logits(uint32_t slot, float temperature, float top_p,
     return arm64_sample_top_p(lg, 129280u, temperature, top_p, &rng_state);
 }
 
-void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len, bool mtp_seeded) {
+void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len, bool mtp_seeded, bool pinned) {
     if (len == 0 || len > seq.size()) return;
     @autoreleasepool {
         KVSnapshot snap;
@@ -2089,14 +2089,54 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
         [blit endEncoding];
         if (did_blit) { [cb commit]; [cb waitUntilCompleted]; }
 
+        snap.pinned = pinned;
         for (size_t idx = 0; idx < kv_snapshots.size(); ++idx) {
             if (kv_snapshots[idx].tokens.size() == snap.tokens.size() && kv_snapshots[idx].tokens == snap.tokens) {
+                snap.pinned = snap.pinned || kv_snapshots[idx].pinned;
                 kv_snapshots.erase(kv_snapshots.begin() + idx);
                 break;
             }
         }
-        if (kv_snapshots.size() >= 8) kv_snapshots.erase(kv_snapshots.begin());
         kv_snapshots.push_back(std::move(snap));
+
+        // Bounded LRU eviction: preserve up to 4 pinned system-prefix snapshots, cap at 32 slots and 4 GiB GPU KV memory.
+        auto snap_gpu_bytes = [](const KVSnapshot& s) -> size_t {
+            size_t tot = 0;
+            for (int k = 0; k < 4; ++k) tot += s.comp_kv_bytes[k] + s.idx_k_bytes[k];
+            return tot;
+        };
+        constexpr size_t MAX_SLOTS = 32;
+        constexpr size_t MAX_PINNED = 4;
+        constexpr size_t MAX_GPU_BYTES = 4ULL << 30;
+
+        size_t pinned_cnt = 0, total_gpu_bytes = 0;
+        for (const auto& s : kv_snapshots) {
+            if (s.pinned) ++pinned_cnt;
+            total_gpu_bytes += snap_gpu_bytes(s);
+        }
+        while (pinned_cnt > MAX_PINNED) {
+            bool erased = false;
+            for (size_t idx = 0; idx + 1 < kv_snapshots.size(); ++idx) {
+                if (kv_snapshots[idx].pinned) {
+                    total_gpu_bytes -= snap_gpu_bytes(kv_snapshots[idx]);
+                    kv_snapshots.erase(kv_snapshots.begin() + idx);
+                    --pinned_cnt;
+                    erased = true;
+                    break;
+                }
+            }
+            if (!erased) break;
+        }
+        while (kv_snapshots.size() > MAX_SLOTS || (total_gpu_bytes > MAX_GPU_BYTES && kv_snapshots.size() > 1)) {
+            int victim = -1;
+            for (size_t idx = 0; idx + 1 < kv_snapshots.size(); ++idx) {
+                if (!kv_snapshots[idx].pinned) { victim = (int)idx; break; }
+            }
+            if (victim < 0) victim = 0;
+            if (kv_snapshots[victim].pinned) --pinned_cnt;
+            total_gpu_bytes -= snap_gpu_bytes(kv_snapshots[victim]);
+            kv_snapshots.erase(kv_snapshots.begin() + victim);
+        }
     }
 }
 

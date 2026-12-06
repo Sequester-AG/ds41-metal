@@ -739,39 +739,80 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     bool split_pre_think = (eff_prefix_cache && total_prompt > 64u && pos + 1u < total_prompt &&
                             prompt_ids.back() == tok.think_start_id);
     uint32_t main_end = split_pre_think ? (total_prompt - 1u) : total_prompt;
-    bool multi_ced = (!has_images && eng.cfg.ced_prefill && pos == 0 && main_end > 128u && eng.cfg.num_layers > 20);
+
+    // Build ordered KV checkpoint targets inside (pos, main_end]:
+    //  1. Pinned checkpoint right before the first <|User|> token (caches system prompt + all tool schemas across users/chats!)
+    //  2. Turn-boundary checkpoints right before subsequent <|User|> tokens (prevents multi-KB fallback when prior thinking is stripped)
+    //  3. Final checkpoint at main_end (right before trailing <think>)
+    struct PrefillSeg { uint32_t end_pos; bool save_snap; bool pinned; };
+    std::vector<PrefillSeg> segs;
+    if (eff_prefix_cache && main_end > pos) {
+        uint32_t last_cp = pos;
+        bool found_first_user = false;
+        for (uint32_t i = 0; i < main_end; ++i) {
+            if (prompt_ids[i] == tok.user_id) {
+                bool is_first = !found_first_user;
+                found_first_user = true;
+                if (i <= pos) continue;
+                if (is_first) {
+                    if (i >= 256u && i + 16u < main_end) {
+                        segs.push_back(PrefillSeg{i, true, true});
+                        last_cp = i;
+                    }
+                } else {
+                    if (i >= last_cp + 1024u && i + 128u < main_end) {
+                        segs.push_back(PrefillSeg{i, true, false});
+                        last_cp = i;
+                    }
+                }
+            }
+        }
+    }
+    if (main_end > pos) {
+        segs.push_back(PrefillSeg{main_end, eff_prefix_cache, false});
+    }
+
     if (main_end > pos + eng.cfg.max_chunk) {
         eng.prepare_prompt_engram(prompt_ids.data() + pos, main_end - pos, pos);
     }
-    while (pos < main_end) {
-        uint32_t rem = main_end - pos;
-        uint32_t chunk = std::min<uint32_t>(rem, eng.cfg.max_chunk);
-        if (multi_ced && rem > eng.cfg.max_chunk && (rem - eng.cfg.max_chunk) < 128u) {
-            chunk = rem - 128u;
-        }
-        bool is_last = (pos + chunk == main_end);
-        uint32_t next_start = 0, next_chunk = 0;
-        if (!is_last) {
-            next_start = pos + chunk;
-            uint32_t nrem = main_end - next_start;
-            next_chunk = std::min<uint32_t>(nrem, eng.cfg.max_chunk);
-            if (multi_ced && nrem > eng.cfg.max_chunk && (nrem - eng.cfg.max_chunk) < 128u) {
-                next_chunk = nrem - 128u;
+    for (size_t si = 0; si < segs.size(); ++si) {
+        const auto& seg = segs[si];
+        bool is_final_seg = (si + 1 == segs.size());
+        uint32_t seg_end = seg.end_pos;
+        uint32_t seg_len = seg_end - pos;
+        // CED (L0..20 + tail-128 L20..39) is valid for any segment > 128 tokens (both cold pos==0 and incremental pos>0!)
+        bool seg_ced = (!has_images && eng.cfg.ced_prefill && seg_len > 128u && eng.cfg.num_layers > 20);
+        while (pos < seg_end) {
+            uint32_t rem = seg_end - pos;
+            uint32_t chunk = std::min<uint32_t>(rem, eng.cfg.max_chunk);
+            if (seg_ced && rem > eng.cfg.max_chunk && (rem - eng.cfg.max_chunk) < 128u) {
+                chunk = rem - 128u;
             }
-            if (next_chunk < 16u) { next_start = 0; next_chunk = 0; }
+            bool is_last_in_seg = (pos + chunk == seg_end);
+            uint32_t next_start = 0, next_chunk = 0;
+            if (!is_last_in_seg) {
+                next_start = pos + chunk;
+                uint32_t nrem = seg_end - next_start;
+                next_chunk = std::min<uint32_t>(nrem, eng.cfg.max_chunk);
+                if (seg_ced && nrem > eng.cfg.max_chunk && (nrem - eng.cfg.max_chunk) < 128u) {
+                    next_chunk = nrem - 128u;
+                }
+                if (next_chunk < 16u) { next_start = 0; next_chunk = 0; }
+            }
+            int ced_mode = seg_ced ? (is_last_in_seg ? 2 : 1) : 0;
+            bool seed_mtp = (use_mtp && eng.has_mtp && is_final_seg &&
+                             (seg_ced ? is_last_in_seg : (pos + chunk + 128u >= main_end)));
+            next_tok = eng.forward(prompt_ids.data() + pos, chunk, pos, false, seed_mtp, nullptr, false, ced_mode,
+                                   has_images ? image_spans : nullptr, next_start, next_chunk);
+            if (seed_mtp) mtp_kv_valid = true;
+            pos += chunk;
+            if (eff_prefix_cache && !is_last_in_seg && !seg_ced) {
+                eng.save_kv_snapshot(prompt_ids, pos, mtp_kv_valid, false);
+            }
         }
-        int ced_mode = multi_ced ? (is_last ? 2 : 1) : 0;
-        bool seed_mtp = (use_mtp && eng.has_mtp && (multi_ced ? is_last : (pos + chunk + 128u >= main_end)));
-        next_tok = eng.forward(prompt_ids.data() + pos, chunk, pos, false, seed_mtp, nullptr, false, ced_mode,
-                               has_images ? image_spans : nullptr, next_start, next_chunk);
-        if (seed_mtp) mtp_kv_valid = true;
-        pos += chunk;
-        if (eff_prefix_cache && !is_last && !multi_ced) {
-            eng.save_kv_snapshot(prompt_ids, pos, mtp_kv_valid);
+        if (seg.save_snap && pos > 0) {
+            eng.save_kv_snapshot(prompt_ids, pos, is_final_seg ? mtp_kv_valid : false, seg.pinned);
         }
-    }
-    if (eff_prefix_cache && main_end > 0) {
-        eng.save_kv_snapshot(prompt_ids, pos, mtp_kv_valid);
     }
     if (pos < total_prompt) {
         bool seed_mtp = (use_mtp && eng.has_mtp);

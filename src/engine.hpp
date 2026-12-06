@@ -65,6 +65,7 @@ struct KVSnapshot {
     float r2_kv_st[3][512];
     float r2_sc_st[3][512];
     bool has_mtp_kv = false;
+    bool pinned = false;
 };
 
 struct EngineConfig {
@@ -165,7 +166,7 @@ struct DS41Engine {
     // Prefix KV Cache Snapshots (5.6 MB/snapshot, zero-copy reuse of append-only comp_kv/idx_k!)
     std::vector<int32_t> live_tokens;
     std::vector<KVSnapshot> kv_snapshots;
-    void save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len, bool mtp_seeded);
+    void save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len, bool mtp_seeded, bool pinned = false);
     uint32_t restore_best_prefix(const std::vector<int32_t>& prompt_ids, bool& out_mtp_seeded);
 
     bool init(const EngineConfig& config);
