@@ -1,0 +1,9 @@
+build/
+*.bin
+*.key
+*.log
+*.air
+*.metallib
+.DS_Store
+__pycache__/
+*.pyc
