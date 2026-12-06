@@ -1822,6 +1822,23 @@ int main(int argc, char** argv) {
 
         std::signal(SIGPIPE, SIG_IGN);
         std::mutex infer_mu;
+
+        // Keep the 296 GB MTLResidencySet hot in AGX GPU page tables across idle gaps (>10s idle otherwise incurs a ~3.2s re-wire stall).
+        std::thread([&]() {
+            while (true) {
+                std::this_thread::sleep_for(std::chrono::seconds(4));
+                std::unique_lock<std::mutex> lk(infer_mu, std::try_to_lock);
+                if (!lk.owns_lock()) continue;
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [eng.mtl.queue commandBuffer];
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    [bl fillBuffer:eng.b_dummy range:NSMakeRange(0, 16) value:0];
+                    [bl endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                }
+            }
+        }).detach();
         std::vector<StoredResponseState> resp_store;
         uint64_t resp_seq = 1;
 
