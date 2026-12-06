@@ -2106,7 +2106,7 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
             return tot;
         };
         constexpr size_t MAX_SLOTS = 32;
-        constexpr size_t MAX_PINNED = 4;
+        constexpr size_t MAX_PINNED = 8;
         constexpr size_t MAX_GPU_BYTES = 4ULL << 30;
 
         size_t pinned_cnt = 0, total_gpu_bytes = 0;
@@ -2138,6 +2138,19 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
             kv_snapshots.erase(kv_snapshots.begin() + victim);
         }
     }
+}
+
+uint32_t DS41Engine::find_longest_common_prefix(const std::vector<int32_t>& prompt_ids, uint32_t max_len) const {
+    uint32_t best = 0;
+    uint32_t lim_p = std::min<uint32_t>(max_len, (uint32_t)prompt_ids.size());
+    for (const auto& s : kv_snapshots) {
+        uint32_t lim = std::min<uint32_t>(lim_p, (uint32_t)s.tokens.size());
+        if (lim <= best) continue;
+        uint32_t k = 0;
+        while (k < lim && s.tokens[k] == prompt_ids[k]) ++k;
+        if (k > best) best = k;
+    }
+    return best;
 }
 
 uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids, bool& out_mtp_seeded) {

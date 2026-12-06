@@ -768,8 +768,30 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
             }
         }
     }
+    if (eff_prefix_cache && main_end > pos + 16u) {
+        uint32_t lcp = eng.find_longest_common_prefix(prompt_ids, main_end);
+        if (lcp >= pos + 256u && lcp + 16u < main_end) {
+            segs.push_back(PrefillSeg{lcp, true, lcp >= 1024u});
+        }
+    }
     if (main_end > pos) {
         segs.push_back(PrefillSeg{main_end, eff_prefix_cache, false});
+    }
+    if (segs.size() > 1) {
+        std::sort(segs.begin(), segs.end(), [](const PrefillSeg& a, const PrefillSeg& b) {
+            return a.end_pos < b.end_pos;
+        });
+        std::vector<PrefillSeg> uniq;
+        uniq.reserve(segs.size());
+        for (const auto& s : segs) {
+            if (!uniq.empty() && uniq.back().end_pos == s.end_pos) {
+                uniq.back().save_snap = uniq.back().save_snap || s.save_snap;
+                uniq.back().pinned = uniq.back().pinned || s.pinned;
+            } else {
+                uniq.push_back(s);
+            }
+        }
+        segs = std::move(uniq);
     }
 
     if (main_end > pos + eng.cfg.max_chunk) {

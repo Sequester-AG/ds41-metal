@@ -168,6 +168,7 @@ struct DS41Engine {
     std::vector<KVSnapshot> kv_snapshots;
     void save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len, bool mtp_seeded, bool pinned = false);
     uint32_t restore_best_prefix(const std::vector<int32_t>& prompt_ids, bool& out_mtp_seeded);
+    uint32_t find_longest_common_prefix(const std::vector<int32_t>& prompt_ids, uint32_t max_len) const;
 
     bool init(const EngineConfig& config);
     void reset_kv();
