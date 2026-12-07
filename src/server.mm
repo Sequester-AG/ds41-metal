@@ -935,10 +935,29 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
         return false;
     };
 
+    std::vector<int32_t> gen_tokens;
+    gen_tokens.reserve(std::min<size_t>(size_t(max_tokens) + 16u, 4096u));
+    auto detect_repetition_loop = [&]() -> size_t {
+        size_t n = gen_tokens.size();
+        if (n < 512u) return 0;
+        const int32_t* g = gen_tokens.data();
+        for (size_t P = 1u; P <= 128u; ++P) {
+            size_t need = std::max<size_t>(512u, P * 8u);
+            if (n < need) continue;
+            bool match = true;
+            for (size_t k = 0; k < need - P; ++k) {
+                if (g[n - 1u - k] != g[n - 1u - k - P]) { match = false; break; }
+            }
+            if (match) return P;
+        }
+        return 0;
+    };
+
     auto emit_tok = [&](int32_t tid) -> bool {
         if (tid == tok.eos_id) return false;
         st.completion_tokens++;
         push_hist(tid);
+        gen_tokens.push_back(tid);
         if (tid == tok.think_end_id) { flush_reasoning(); in_think = false; regime_reset_req = true; return st.completion_tokens < max_tokens; }
         if (tid == tok.think_start_id) { in_think = true; return st.completion_tokens < max_tokens; }
         std::string piece = tok.decode_token(tid);
@@ -950,6 +969,15 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
             }
         }
         if (check_stop()) return false;
+        if ((gen_tokens.size() & 31u) == 0u) {
+            size_t loop_p = detect_repetition_loop();
+            if (loop_p > 0) {
+                std::printf("[loop-break] period=%zu gen=%d\n", loop_p, st.completion_tokens);
+                std::fflush(stdout);
+                st.finish_reason = "length";
+                return false;
+            }
+        }
         if (st.completion_tokens >= max_tokens) {
             st.finish_reason = "length";
             return false;
@@ -1470,14 +1498,41 @@ static std::string canonical_tool_key(const std::string& raw) {
     return out;
 }
 
+static int bounded_edit_distance(const std::string& a, const std::string& b, int max_dist) {
+    int n = (int)a.size(), m = (int)b.size();
+    if (std::abs(n - m) > max_dist) return max_dist + 1;
+    std::vector<int> prev(size_t(m + 1)), cur(size_t(m + 1));
+    for (int j = 0; j <= m; ++j) prev[size_t(j)] = j;
+    for (int i = 1; i <= n; ++i) {
+        cur[0] = i;
+        int row_min = cur[0];
+        for (int j = 1; j <= m; ++j) {
+            int cost = (a[size_t(i - 1)] == b[size_t(j - 1)]) ? 0 : 1;
+            int v = std::min({prev[size_t(j)] + 1, cur[size_t(j - 1)] + 1, prev[size_t(j - 1)] + cost});
+            cur[size_t(j)] = v;
+            if (v < row_min) row_min = v;
+        }
+        if (row_min > max_dist) return max_dist + 1;
+        prev.swap(cur);
+    }
+    return prev[size_t(m)];
+}
+
 static void reconcile_declared_tool_calls(std::vector<ds41::ToolCallItem>& calls, const std::vector<std::string>& declared) {
     if (calls.empty() || declared.empty()) return;
     for (auto& tc : calls) {
         bool exact = false;
         for (const auto& d : declared) { if (d == tc.name) { exact = true; break; } }
         if (exact) continue;
-        std::string ck = canonical_tool_key(tc.name);
+        std::string raw_name = tc.name;
+        bool had_ellipsis = false;
+        while (raw_name.size() >= 3 && raw_name.compare(raw_name.size() - 3, 3, "...") == 0) {
+            raw_name.resize(raw_name.size() - 3);
+            had_ellipsis = true;
+        }
+        std::string ck = canonical_tool_key(raw_name);
         if (ck.empty()) continue;
+
         // 1. Exact canonical match (handles __ -> _, repeated word tokens like legal_legal, . or /)
         int exact_hits = 0;
         std::string exact_match;
@@ -1485,6 +1540,7 @@ static void reconcile_declared_tool_calls(std::vector<ds41::ToolCallItem>& calls
             if (canonical_tool_key(d) == ck) { ++exact_hits; exact_match = d; }
         }
         if (exact_hits == 1) { tc.name = exact_match; continue; }
+
         // 2. Unambiguous prefix match for truncated server-qualified names (e.g. mcp_vattel_legal_ -> mcp__vattel_legal__search_official_law)
         if (ck.size() >= 8) {
             int pref_hits = 0;
@@ -1495,6 +1551,46 @@ static void reconcile_declared_tool_calls(std::vector<ds41::ToolCallItem>& calls
                 if (dk.rfind(ck_pref, 0) == 0) { ++pref_hits; pref_match = d; }
             }
             if (pref_hits == 1) { tc.name = pref_match; continue; }
+        }
+
+        // 3. Unambiguous unique MCP action suffix match (e.g. mcp_attel_legal_search_official_law -> mcp__vattel_legal__search_official_law)
+        {
+            int suf_hits = 0;
+            std::string suf_match;
+            for (const auto& d : declared) {
+                if (d.rfind("mcp__", 0) != 0) continue;
+                size_t sep = d.find("__", 5);
+                if (sep == std::string::npos) continue;
+                std::string action = canonical_tool_key(d.substr(sep + 2));
+                if (action.size() < 8) continue;
+                std::string suf = "_" + action;
+                if (ck == action || (ck.size() > suf.size() && ck.compare(ck.size() - suf.size(), suf.size(), suf) == 0)) {
+                    ++suf_hits;
+                    suf_match = d;
+                }
+            }
+            if (suf_hits == 1) { tc.name = suf_match; continue; }
+        }
+
+        // 4. Unambiguous bounded edit-distance <= 2 match (handles 1-2 char drops like mcp_attel_legal_search_...)
+        if (ck.size() >= 10) {
+            int best_d = 3, second_d = 3;
+            std::string best_match;
+            for (const auto& d : declared) {
+                std::string dk = canonical_tool_key(d);
+                int dist = bounded_edit_distance(ck, dk, 2);
+                if (had_ellipsis && ck.size() >= 12 && dk.size() > ck.size()) {
+                    int pdist = bounded_edit_distance(ck, dk.substr(0, std::min(dk.size(), ck.size() + 2)), 2);
+                    int pdist2 = bounded_edit_distance(ck, dk.substr(0, ck.size()), 2);
+                    dist = std::min({dist, pdist, pdist2});
+                }
+                if (dist < best_d) { second_d = best_d; best_d = dist; best_match = d; }
+                else if (dist < second_d) { second_d = dist; }
+            }
+            if (best_d <= 2 && second_d >= best_d + 2) {
+                tc.name = best_match;
+                continue;
+            }
         }
     }
 }
