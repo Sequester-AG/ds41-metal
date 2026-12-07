@@ -278,16 +278,30 @@ static std::vector<ds41::ToolCallItem> parse_dsml_tool_calls(const std::string& 
     while (true) {
         size_t s = dsml_block.find(inv_open, pos);
         if (s == std::string::npos) break;
-        size_t tag_end = dsml_block.find('>', s + inv_open.size());
-        if (tag_end == std::string::npos) break;
-        std::string header = dsml_block.substr(s, tag_end - s);
-        std::string tool_name;
-        size_t np = header.find("name=\"");
-        if (np != std::string::npos) {
-            size_t ne = header.find('"', np + 6);
-            if (ne != std::string::npos) tool_name = header.substr(np + 6, ne - (np + 6));
+        size_t hdr_start = s + inv_open.size();
+        size_t tag_end = dsml_block.find('>', hdr_start);
+        size_t next_par = dsml_block.find(par_open, hdr_start);
+        size_t next_close = dsml_block.find(inv_close, hdr_start);
+        size_t limit = std::min(next_par, next_close);
+        size_t hdr_end = tag_end;
+        size_t body_start = (tag_end != std::string::npos) ? (tag_end + 1) : dsml_block.size();
+        if (hdr_end == std::string::npos || hdr_end > limit) {
+            // Recover when the model omits the closing quote/> on <invoke name="..."> before <parameter>.
+            hdr_end = (limit != std::string::npos) ? limit : dsml_block.size();
+            body_start = hdr_end;
         }
-        size_t body_start = tag_end + 1;
+        std::string header = dsml_block.substr(s, hdr_end - s);
+        std::string tool_name;
+        size_t np = header.find("name=");
+        if (np != std::string::npos) {
+            size_t ns = np + 5;
+            while (ns < header.size() && (header[ns] == ' ' || header[ns] == '"' || header[ns] == '\'')) ++ns;
+            size_t ne = ns;
+            while (ne < header.size() && header[ne] != '"' && header[ne] != '\'' &&
+                   header[ne] != ' ' && header[ne] != '\t' && header[ne] != '\r' &&
+                   header[ne] != '\n' && header[ne] != '>' && header[ne] != '<') ++ne;
+            if (ne > ns) tool_name = header.substr(ns, ne - ns);
+        }
         size_t body_end = dsml_block.find(inv_close, body_start);
         if (body_end == std::string::npos) body_end = dsml_block.size();
         std::string inv_body = dsml_block.substr(body_start, body_end - body_start);
@@ -1426,6 +1440,65 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     return st;
 }
 
+
+static std::string canonical_tool_key(const std::string& raw) {
+    std::string norm;
+    norm.reserve(raw.size());
+    bool prev_us = false;
+    for (unsigned char ch : raw) {
+        if (ch == '_' || ch == '.' || ch == '/' || ch == '-') {
+            if (!prev_us && !norm.empty()) norm.push_back('_');
+            prev_us = true;
+        } else {
+            norm.push_back((char)std::tolower(ch));
+            prev_us = false;
+        }
+    }
+    while (!norm.empty() && norm.back() == '_') norm.pop_back();
+    // Collapse accidental duplicate adjacent tokens (e.g. mcp_vattel_legal_legal_search -> mcp_vattel_legal_search)
+    std::vector<std::string> parts;
+    size_t i = 0;
+    while (i < norm.size()) {
+        size_t j = norm.find('_', i);
+        if (j == std::string::npos) j = norm.size();
+        std::string tok = norm.substr(i, j - i);
+        if (!tok.empty() && (parts.empty() || parts.back() != tok)) parts.push_back(std::move(tok));
+        i = (j < norm.size()) ? (j + 1) : norm.size();
+    }
+    std::string out;
+    for (size_t k = 0; k < parts.size(); ++k) { if (k) out.push_back('_'); out += parts[k]; }
+    return out;
+}
+
+static void reconcile_declared_tool_calls(std::vector<ds41::ToolCallItem>& calls, const std::vector<std::string>& declared) {
+    if (calls.empty() || declared.empty()) return;
+    for (auto& tc : calls) {
+        bool exact = false;
+        for (const auto& d : declared) { if (d == tc.name) { exact = true; break; } }
+        if (exact) continue;
+        std::string ck = canonical_tool_key(tc.name);
+        if (ck.empty()) continue;
+        // 1. Exact canonical match (handles __ -> _, repeated word tokens like legal_legal, . or /)
+        int exact_hits = 0;
+        std::string exact_match;
+        for (const auto& d : declared) {
+            if (canonical_tool_key(d) == ck) { ++exact_hits; exact_match = d; }
+        }
+        if (exact_hits == 1) { tc.name = exact_match; continue; }
+        // 2. Unambiguous prefix match for truncated server-qualified names (e.g. mcp_vattel_legal_ -> mcp__vattel_legal__search_official_law)
+        if (ck.size() >= 8) {
+            int pref_hits = 0;
+            std::string pref_match;
+            std::string ck_pref = ck + "_";
+            for (const auto& d : declared) {
+                std::string dk = canonical_tool_key(d);
+                if (dk.rfind(ck_pref, 0) == 0) { ++pref_hits; pref_match = d; }
+            }
+            if (pref_hits == 1) { tc.name = pref_match; continue; }
+        }
+    }
+}
+
 static std::string build_tool_calls_json(const std::vector<ds41::ToolCallItem>& tcs, bool for_delta) {
     std::string s = "[";
     for (size_t i = 0; i < tcs.size(); ++i) {
@@ -2021,6 +2094,7 @@ int main(int argc, char** argv) {
                                 std::string ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n";
                                 send_all(cfd, ev);
                             }, &image_spans);
+                        reconcile_declared_tool_calls(st.tool_calls, creq.tool_names);
                         if (!st.tool_calls.empty()) {
                             std::string tc_ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":" + build_tool_calls_json(st.tool_calls, true) + "},\"finish_reason\":null}]}\n\n";
                             send_all(cfd, tc_ev);
@@ -2046,6 +2120,7 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                     } else {
                         auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs, nullptr, &image_spans);
+                        reconcile_declared_tool_calls(st.tool_calls, creq.tool_names);
                         int prefill_n = std::max(0, st.prompt_tokens - st.cached_tokens);
                         double prompt_ms = std::max(0.01, st.prefill_s * 1000.0);
                         double decode_ms = std::max(0.01, st.decode_s * 1000.0);
