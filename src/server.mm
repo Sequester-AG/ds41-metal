@@ -353,6 +353,7 @@ static std::vector<ds41::ToolCallItem> parse_dsml_tool_calls(const std::string& 
 struct ChatReq {
     std::vector<ds41::ChatMessage> messages;
     std::vector<std::string> tool_schemas_json;
+    std::vector<std::string> tool_names;
     std::vector<std::string> stop_seqs;
     int max_tokens = 8192;
     float temperature = 0.0f;
@@ -492,6 +493,7 @@ static ChatReq parse_chat_req(const std::string& body) {
                                 if (!nm || nm->str_or() != forced_tool_name) continue;
                             }
                             req.tool_schemas_json.push_back(fn->dump());
+                            if (const auto* nm = fn->get("name")) req.tool_names.push_back(nm->str_or());
                         }
                     }
                 }
@@ -1879,6 +1881,7 @@ int main(int argc, char** argv) {
             }
         }).detach();
         std::vector<StoredResponseState> resp_store;
+        std::atomic<uint64_t> chat_seq{1};
         uint64_t resp_seq = 1;
 
         auto build_models_json = [&]() {
@@ -1979,6 +1982,19 @@ int main(int argc, char** argv) {
                     auto t_req0 = std::chrono::steady_clock::now();
                     ChatReq creq = parse_chat_req(body);
                     std::string model_esc = json_escape(creq.model);
+                    std::string req_id = "chatcmpl-" + std::to_string(chat_seq.fetch_add(1, std::memory_order_relaxed));
+                    if (!creq.tool_names.empty()) {
+                        static std::mutex tn_mu;
+                        static std::string last_tn;
+                        std::string tn;
+                        for (size_t i = 0; i < creq.tool_names.size(); ++i) { if (i) tn += ","; tn += creq.tool_names[i]; }
+                        std::lock_guard<std::mutex> tlk(tn_mu);
+                        if (tn != last_tn) {
+                            last_tn = tn;
+                            std::printf("[tools] decl=%zu names=[%s]\n", creq.tool_names.size(), tn.c_str());
+                            std::fflush(stdout);
+                        }
+                    }
                     auto t_wait0 = std::chrono::steady_clock::now();
                     GateGuard lk(infer_gate, creq.stream);
                     double wait_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wait0).count();
@@ -2002,11 +2018,11 @@ int main(int argc, char** argv) {
                         auto st = run_generate(eng, tok, prompt_ids, creq.max_tokens, creq.temperature, creq.top_p, use_mtp, true, creq.thinking, creq.stop_seqs,
                             [&](const std::string& piece, bool is_reasoning) {
                                 std::string field = is_reasoning ? "reasoning_content" : "content";
-                                std::string ev = "data: {\"id\":\"ds41-metal\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n";
+                                std::string ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n";
                                 send_all(cfd, ev);
                             }, &image_spans);
                         if (!st.tool_calls.empty()) {
-                            std::string tc_ev = "data: {\"id\":\"ds41-metal\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":" + build_tool_calls_json(st.tool_calls, true) + "},\"finish_reason\":null}]}\n\n";
+                            std::string tc_ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":" + build_tool_calls_json(st.tool_calls, true) + "},\"finish_reason\":null}]}\n\n";
                             send_all(cfd, tc_ev);
                         }
                         int prefill_n = std::max(0, st.prompt_tokens - st.cached_tokens);
@@ -2014,15 +2030,17 @@ int main(int argc, char** argv) {
                         double decode_ms = std::max(0.01, st.decode_s * 1000.0);
                         char ubuf[1024];
                         std::snprintf(ubuf, sizeof(ubuf),
-                            "data: {\"id\":\"ds41-metal\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d},\"prompt_eval_duration\":%.3f,\"generation_duration\":%.3f,\"prompt_tokens_per_second\":%.2f,\"generation_tokens_per_second\":%.2f},\"timings\":{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"predicted_n\":%d,\"predicted_ms\":%.2f}}\n\ndata: [DONE]\n\n",
-                            model_esc.c_str(), st.finish_reason.c_str(), st.prompt_tokens, st.completion_tokens, st.prompt_tokens + st.completion_tokens,
+                            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d},\"prompt_eval_duration\":%.3f,\"generation_duration\":%.3f,\"prompt_tokens_per_second\":%.2f,\"generation_tokens_per_second\":%.2f},\"timings\":{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"predicted_n\":%d,\"predicted_ms\":%.2f}}\n\ndata: [DONE]\n\n",
+                            req_id.c_str(), model_esc.c_str(), st.finish_reason.c_str(), st.prompt_tokens, st.completion_tokens, st.prompt_tokens + st.completion_tokens,
                             st.cached_tokens, st.prefill_s, st.decode_s,
                             prefill_n / std::max(st.prefill_s, 1e-6),
                             st.completion_tokens / std::max(st.decode_s, 1e-6),
                             prefill_n, prompt_ms, st.completion_tokens, decode_ms);
                         send_all(cfd, ubuf);
-                        std::printf("[req] api=chat stream=1 prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
-                                    st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
+                        std::string tc_names;
+                        for (size_t ti = 0; ti < st.tool_calls.size(); ++ti) { if (ti) tc_names += ","; tc_names += st.tool_calls[ti].name; }
+                        std::printf("[req] api=chat stream=1 id=%s prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu(%s) decl=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
+                                    req_id.c_str(), st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(), tc_names.c_str(), creq.tool_names.size(),
                                     wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
                                     st.mtp_cycles, st.copy_cycles, st.m1_steps);
                         std::fflush(stdout);
@@ -2044,7 +2062,7 @@ int main(int argc, char** argv) {
                         if (!st.reasoning.empty()) msg_json += ",\"reasoning_content\":\"" + json_escape(st.reasoning) + "\"";
                         if (!st.tool_calls.empty()) msg_json += ",\"tool_calls\":" + build_tool_calls_json(st.tool_calls, false);
                         msg_json += "}";
-                        std::string j = "{\"id\":\"ds41-metal\",\"object\":\"chat.completion\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"message\":" + msg_json + ",\"finish_reason\":\"" + st.finish_reason + "\"}]," + std::string(ubuf) + "}";
+                        std::string j = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"message\":" + msg_json + ",\"finish_reason\":\"" + st.finish_reason + "\"}]," + std::string(ubuf) + "}";
                         std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
                         send_all(cfd, resp);
                         std::printf("[req] api=chat stream=0 prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
