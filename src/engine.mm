@@ -2107,7 +2107,7 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
         };
         constexpr size_t MAX_SLOTS = 32;
         constexpr size_t MAX_PINNED = 8;
-        constexpr size_t MAX_GPU_BYTES = 4ULL << 30;
+        constexpr size_t MAX_GPU_BYTES = 36ULL << 30;
 
         size_t pinned_cnt = 0, total_gpu_bytes = 0;
         for (const auto& s : kv_snapshots) {
