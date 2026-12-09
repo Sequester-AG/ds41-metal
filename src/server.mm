@@ -264,24 +264,76 @@ static std::string encode_json_args_to_dsml(const std::string& args_json) {
     return out;
 }
 
+// Match DeepSeek V4.1 DSML tag variants (with or without space after ｜, calls or function_calls)
+static size_t find_any_tag(const std::string& s, size_t pos, const std::initializer_list<const char*>& tags, size_t* out_len = nullptr) {
+    size_t best = std::string::npos;
+    size_t blen = 0;
+    for (const char* t : tags) {
+        size_t p = s.find(t, pos);
+        if (p != std::string::npos && (best == std::string::npos || p < best)) {
+            best = p;
+            blen = std::strlen(t);
+        }
+    }
+    if (out_len) *out_len = blen;
+    return best;
+}
+
+static size_t find_dsml_open(const std::string& s, size_t pos = 0) {
+    return find_any_tag(s, pos, {
+        "<｜DSML｜ calls>", "<｜DSML｜calls>",
+        "<｜DSML｜ function_calls>", "<｜DSML｜function_calls>",
+        "<|DSML| calls>", "<|DSML|calls>",
+        "<|DSML| function_calls>", "<|DSML|function_calls>"
+    });
+}
+
+static size_t find_dsml_close(const std::string& s, size_t pos = 0) {
+    return find_any_tag(s, pos, {
+        "</｜DSML｜ calls>", "</｜DSML｜calls>",
+        "</｜DSML｜ function_calls>", "</｜DSML｜function_calls>",
+        "</|DSML| calls>", "</|DSML|calls>",
+        "</|DSML| function_calls>", "</|DSML|function_calls>"
+    });
+}
+
+static size_t partial_dsml_open_suffix(const std::string& s) {
+    static const char* const kOpens[] = {
+        "<｜DSML｜ calls>", "<｜DSML｜calls>",
+        "<｜DSML｜ function_calls>", "<｜DSML｜function_calls>",
+        "<|DSML| calls>", "<|DSML|calls>",
+        "<|DSML| function_calls>", "<|DSML|function_calls>"
+    };
+    size_t hold = 0;
+    for (const char* tag : kOpens) {
+        size_t tlen = std::strlen(tag);
+        size_t max_k = std::min(s.size(), tlen - 1);
+        for (size_t k = max_k; k > hold; --k) {
+            if (s.compare(s.size() - k, k, tag, 0, k) == 0) { hold = k; break; }
+        }
+    }
+    return hold;
+}
+
 // Parse DeepSeek V4.1 <｜DSML｜ calls>...</｜DSML｜ calls> block -> OpenAI ToolCallItems
 static std::atomic<uint64_t> g_call_counter{1};
 
 static std::vector<ds41::ToolCallItem> parse_dsml_tool_calls(const std::string& dsml_block) {
     std::vector<ds41::ToolCallItem> calls;
-    const std::string inv_open = "<｜DSML｜ invoke";
-    const std::string inv_close = "</｜DSML｜ invoke>";
-    const std::string par_open = "<｜DSML｜ parameter";
-    const std::string par_close = "</｜DSML｜ parameter>";
+    const std::initializer_list<const char*> inv_opens  = {"<｜DSML｜ invoke", "<｜DSML｜invoke", "<|DSML| invoke", "<|DSML|invoke"};
+    const std::initializer_list<const char*> inv_closes = {"</｜DSML｜ invoke>", "</｜DSML｜invoke>", "</|DSML| invoke>", "</|DSML|invoke>"};
+    const std::initializer_list<const char*> par_opens  = {"<｜DSML｜ parameter", "<｜DSML｜parameter", "<|DSML| parameter", "<|DSML|parameter"};
+    const std::initializer_list<const char*> par_closes = {"</｜DSML｜ parameter>", "</｜DSML｜parameter>", "</|DSML| parameter>", "</|DSML|parameter>"};
 
     size_t pos = 0;
     while (true) {
-        size_t s = dsml_block.find(inv_open, pos);
+        size_t inv_open_len = 0;
+        size_t s = find_any_tag(dsml_block, pos, inv_opens, &inv_open_len);
         if (s == std::string::npos) break;
-        size_t hdr_start = s + inv_open.size();
+        size_t hdr_start = s + inv_open_len;
         size_t tag_end = dsml_block.find('>', hdr_start);
-        size_t next_par = dsml_block.find(par_open, hdr_start);
-        size_t next_close = dsml_block.find(inv_close, hdr_start);
+        size_t next_par = find_any_tag(dsml_block, hdr_start, par_opens);
+        size_t next_close = find_any_tag(dsml_block, hdr_start, inv_closes);
         size_t limit = std::min(next_par, next_close);
         size_t hdr_end = tag_end;
         size_t body_start = (tag_end != std::string::npos) ? (tag_end + 1) : dsml_block.size();
@@ -295,14 +347,28 @@ static std::vector<ds41::ToolCallItem> parse_dsml_tool_calls(const std::string& 
         size_t np = header.find("name=");
         if (np != std::string::npos) {
             size_t ns = np + 5;
-            while (ns < header.size() && (header[ns] == ' ' || header[ns] == '"' || header[ns] == '\'')) ++ns;
+            while (ns < header.size() && (header[ns] == ' ' || header[ns] == '\t')) ++ns;
+            char quote = 0;
+            if (ns < header.size() && (header[ns] == '"' || header[ns] == '\'')) {
+                quote = header[ns++];
+            }
             size_t ne = ns;
-            while (ne < header.size() && header[ne] != '"' && header[ne] != '\'' &&
-                   header[ne] != ' ' && header[ne] != '\t' && header[ne] != '\r' &&
-                   header[ne] != '\n' && header[ne] != '>' && header[ne] != '<') ++ne;
-            if (ne > ns) tool_name = header.substr(ns, ne - ns);
+            if (quote) {
+                while (ne < header.size() && header[ne] != quote &&
+                       header[ne] != '\r' && header[ne] != '\n' &&
+                       header[ne] != '>' && header[ne] != '<') ++ne;
+                for (size_t k = ns; k < ne; ++k) {
+                    if (header[k] != ' ' && header[k] != '\t') tool_name.push_back(header[k]);
+                }
+            } else {
+                while (ne < header.size() && header[ne] != '"' && header[ne] != '\'' &&
+                       header[ne] != ' ' && header[ne] != '\t' && header[ne] != '\r' &&
+                       header[ne] != '\n' && header[ne] != '>' && header[ne] != '<') ++ne;
+                if (ne > ns) tool_name = header.substr(ns, ne - ns);
+            }
         }
-        size_t body_end = dsml_block.find(inv_close, body_start);
+        size_t inv_close_len = 0;
+        size_t body_end = find_any_tag(dsml_block, body_start, inv_closes, &inv_close_len);
         if (body_end == std::string::npos) body_end = dsml_block.size();
         std::string inv_body = dsml_block.substr(body_start, body_end - body_start);
 
@@ -311,9 +377,10 @@ static std::vector<ds41::ToolCallItem> parse_dsml_tool_calls(const std::string& 
         size_t ppos = 0;
         int pcnt = 0;
         while (true) {
-            size_t ps = inv_body.find(par_open, ppos);
+            size_t par_open_len = 0;
+            size_t ps = find_any_tag(inv_body, ppos, par_opens, &par_open_len);
             if (ps == std::string::npos) break;
-            size_t pte = inv_body.find('>', ps + par_open.size());
+            size_t pte = inv_body.find('>', ps + par_open_len);
             if (pte == std::string::npos) break;
             std::string phdr = inv_body.substr(ps, pte - ps);
             std::string pname;
@@ -326,7 +393,8 @@ static std::vector<ds41::ToolCallItem> parse_dsml_tool_calls(const std::string& 
             if (phdr.find("string=\"false\"") != std::string::npos) is_str = false;
 
             size_t vs = pte + 1;
-            size_t ve = inv_body.find(par_close, vs);
+            size_t par_close_len = 0;
+            size_t ve = find_any_tag(inv_body, vs, par_closes, &par_close_len);
             if (ve == std::string::npos) ve = inv_body.size();
             std::string pval = inv_body.substr(vs, ve - vs);
 
@@ -336,16 +404,29 @@ static std::vector<ds41::ToolCallItem> parse_dsml_tool_calls(const std::string& 
                 if (is_str) {
                     args_json += "\"" + json_escape(pval) + "\"";
                 } else {
-                    // Trim whitespace around JSON value; validate or fallback to string
+                    // Trim whitespace around JSON value; validate strictly or fallback to JSON string
                     size_t a = 0, b = pval.size();
                     while (a < b && (pval[a] == ' ' || pval[a] == '\t' || pval[a] == '\n' || pval[a] == '\r')) ++a;
                     while (b > a && (pval[b-1] == ' ' || pval[b-1] == '\t' || pval[b-1] == '\n' || pval[b-1] == '\r')) --b;
                     std::string trimmed = pval.substr(a, b - a);
-                    args_json += trimmed.empty() ? "null" : trimmed;
+                    if (trimmed.empty()) {
+                        args_json += "null";
+                    } else {
+                        JsonVal check_v;
+                        JsonParser check_p{trimmed, 0};
+                        check_p.skip_ws();
+                        bool valid_json = check_p.parse_val(check_v);
+                        if (valid_json) {
+                            check_p.skip_ws();
+                            valid_json = (check_p.i == trimmed.size());
+                        }
+                        if (valid_json) args_json += trimmed;
+                        else args_json += "\"" + json_escape(trimmed) + "\"";
+                    }
                 }
                 ++pcnt;
             }
-            ppos = (ve < inv_body.size()) ? (ve + par_close.size()) : inv_body.size();
+            ppos = (ve < inv_body.size()) ? (ve + par_close_len) : inv_body.size();
         }
         args_json += "}";
 
@@ -356,7 +437,7 @@ static std::vector<ds41::ToolCallItem> parse_dsml_tool_calls(const std::string& 
             item.arguments_json = std::move(args_json);
             calls.push_back(std::move(item));
         }
-        pos = (body_end < dsml_block.size()) ? (body_end + inv_close.size()) : dsml_block.size();
+        pos = (body_end < dsml_block.size()) ? (body_end + inv_close_len) : dsml_block.size();
     }
     return calls;
 }
@@ -627,14 +708,6 @@ static size_t utf8_complete_prefix_len(const std::string& s) {
     return n;
 }
 
-static size_t partial_suffix_match(const std::string& buf, const std::string& needle) {
-    size_t max_k = std::min(buf.size(), needle.size() - 1);
-    for (size_t k = max_k; k > 0; --k) {
-        if (buf.compare(buf.size() - k, k, needle, 0, k) == 0) return k;
-    }
-    return 0;
-}
-
 static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& tok,
                              const std::vector<int32_t>& prompt_ids, int max_tokens,
                              float temperature, float top_p, bool use_mtp, bool use_prefix_cache,
@@ -861,11 +934,10 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     if (!greedy) next_tok = eng.sample_logits(0, temperature, top_p, rng);
     st.prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
 
-    // Streaming DSML <｜DSML｜ calls> interceptor (outside <think>)
-    const std::string dsml_start = "<｜DSML｜ calls>";
-    const std::string dsml_end   = "</｜DSML｜ calls>";
+    // Streaming DSML <｜DSML｜ calls> / <｜DSML｜calls> / <｜DSML｜ function_calls> interceptor
     bool in_think = start_in_think;
     bool in_dsml = false;
+    bool loop_broken = false;
     bool regime_reset_req = false;
     std::string pending_content;
     std::string pending_reasoning;
@@ -898,7 +970,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
             return;
         }
         pending_content += piece;
-        size_t dp = pending_content.find(dsml_start);
+        size_t dp = find_dsml_open(pending_content);
         if (dp != std::string::npos) {
             if (dp > 0) {
                 std::string before = pending_content.substr(0, dp);
@@ -910,7 +982,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
             in_dsml = true;
             return;
         }
-        size_t hold = partial_suffix_match(pending_content, dsml_start);
+        size_t hold = partial_dsml_open_suffix(pending_content);
         size_t avail = pending_content.size() - hold;
         if (avail > 0) {
             size_t clen = utf8_complete_prefix_len(pending_content.substr(0, avail));
@@ -924,7 +996,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     };
 
     auto check_stop = [&]() -> bool {
-        if (in_dsml && dsml_raw.find(dsml_end) != std::string::npos) return true;
+        if (in_dsml && find_dsml_close(dsml_raw) != std::string::npos) return true;
         for (const auto& s : stop_seqs) {
             if (!in_think && !in_dsml && st.content.size() >= s.size() &&
                 st.content.compare(st.content.size() - s.size(), s.size(), s) == 0) {
@@ -972,8 +1044,10 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
         if ((gen_tokens.size() & 31u) == 0u) {
             size_t loop_p = detect_repetition_loop();
             if (loop_p > 0) {
-                std::printf("[loop-break] period=%zu gen=%d\n", loop_p, st.completion_tokens);
+                std::printf("[loop-break] period=%zu gen=%d in_think=%d in_dsml=%d\n",
+                            loop_p, st.completion_tokens, int(in_think), int(in_dsml));
                 std::fflush(stdout);
+                loop_broken = true;
                 st.finish_reason = "length";
                 return false;
             }
@@ -1422,7 +1496,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
         pending_content.clear();
     }
     if (!in_dsml && st.tool_calls.empty()) {
-        size_t dp = st.reasoning.find(dsml_start);
+        size_t dp = find_dsml_open(st.reasoning);
         if (dp != std::string::npos) {
             dsml_raw = st.reasoning.substr(dp);
             st.reasoning.resize(dp);
@@ -1430,18 +1504,25 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
         }
     }
     if (in_dsml && !dsml_raw.empty()) {
-        st.tool_calls = parse_dsml_tool_calls(dsml_raw);
-        if (!st.tool_calls.empty()) {
-            st.finish_reason = "tool_calls";
+        if (loop_broken && find_dsml_close(dsml_raw) == std::string::npos) {
+            // Never emit loop-corrupted partial DSML as bogus tool calls or raw text.
+            std::printf("[dsml-drop] reason=loop_broken bytes=%zu\n", dsml_raw.size());
+            std::fflush(stdout);
         } else {
-            // Fallback: malformed DSML block -> emit raw text
-            st.content += dsml_raw;
-            if (on_piece) on_piece(dsml_raw, false);
+            st.tool_calls = parse_dsml_tool_calls(dsml_raw);
+            if (!st.tool_calls.empty()) {
+                st.finish_reason = "tool_calls";
+            } else {
+                // Never leak raw <｜DSML｜ ...> control markup into user-facing content.
+                std::printf("[dsml-drop] reason=no_valid_invoke bytes=%zu\n", dsml_raw.size());
+                std::fflush(stdout);
+            }
         }
     }
 
     // Save end-of-generation snapshot so next turn reuses BOTH prompt AND assistant response!
-    if (use_prefix_cache && history.size() == size_t(pos) && pos > prompt_ids.size()) {
+    // Never cache a degenerate repetition-loop tail into the KV pool.
+    if (use_prefix_cache && !loop_broken && history.size() == size_t(pos) && pos > prompt_ids.size()) {
         eng.save_kv_snapshot(history, pos, mtp_kv_valid);
     }
 
@@ -2165,7 +2246,8 @@ int main(int argc, char** argv) {
                         }
                     }
                     auto t_wait0 = std::chrono::steady_clock::now();
-                    GateGuard lk(infer_gate, creq.stream);
+                    // Tiny readiness probes (max_tokens <= 4) share high priority with interactive streams.
+                    GateGuard lk(infer_gate, creq.stream || creq.max_tokens <= 4);
                     double wait_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wait0).count();
                     auto t_tok0 = std::chrono::steady_clock::now();
                     auto raw_ids = tok.encode_chat_v41(
