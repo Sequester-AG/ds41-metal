@@ -809,14 +809,22 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
         return cnt;
     };
 
-    // 1. Prefix KV Cache Lookup + Incremental Prefill
+    // 1. Prefix KV Cache Lookup + Incremental Prefill (works for BOTH text-only and multimodal chats!)
     auto tp0 = std::chrono::steady_clock::now();
     const bool has_images = (image_spans != nullptr && !image_spans->empty());
-    const bool eff_prefix_cache = use_prefix_cache && !has_images;
+    std::vector<ds41::ImageSpanSig> img_sigs;
+    if (has_images) {
+        img_sigs.reserve(image_spans->size());
+        for (const auto& sp : *image_spans) {
+            img_sigs.push_back(ds41::ImageSpanSig{sp.start_pos, sp.n_tokens, sp.content_hash});
+        }
+    }
+    const std::vector<ds41::ImageSpanSig>* img_sigs_ptr = has_images ? &img_sigs : nullptr;
+    const bool eff_prefix_cache = use_prefix_cache;
     bool mtp_kv_valid = false;
     uint32_t pos = 0;
     if (eff_prefix_cache) {
-        pos = eng.restore_best_prefix(prompt_ids, mtp_kv_valid);
+        pos = eng.restore_best_prefix(prompt_ids, mtp_kv_valid, img_sigs_ptr);
         st.cached_tokens = (int)pos;
     } else {
         eng.reset_kv();
@@ -858,7 +866,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
         }
     }
     if (eff_prefix_cache && main_end > pos + 1u) {
-        uint32_t lcp = eng.find_longest_common_prefix(prompt_ids, main_end);
+        uint32_t lcp = eng.find_longest_common_prefix(prompt_ids, main_end, img_sigs_ptr);
         if (lcp >= pos + 256u && lcp + 1u < main_end) {
             segs.push_back(PrefillSeg{lcp, true, lcp >= 1024u});
         }
@@ -891,8 +899,14 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
         bool is_final_seg = (si + 1 == segs.size());
         uint32_t seg_end = seg.end_pos;
         uint32_t seg_len = seg_end - pos;
-        // CED (L0..20 + tail-128 L20..39) is valid for any segment > 128 tokens (both cold pos==0 and incremental pos>0!)
-        bool seg_ced = (!has_images && eng.cfg.ced_prefill && seg_len > 128u && eng.cfg.num_layers > 20);
+        bool seg_has_img = false;
+        if (has_images) {
+            for (const auto& sp : *image_spans) {
+                if (sp.start_pos < seg_end && sp.start_pos + sp.n_tokens > pos) { seg_has_img = true; break; }
+            }
+        }
+        // CED (L0..20 + tail-128 L20..39) is valid for any text-only segment > 128 tokens (cold or incremental!)
+        bool seg_ced = (!seg_has_img && eng.cfg.ced_prefill && seg_len > 128u && eng.cfg.num_layers > 20);
         while (pos < seg_end) {
             uint32_t rem = seg_end - pos;
             uint32_t chunk = std::min<uint32_t>(rem, eng.cfg.max_chunk);
@@ -918,11 +932,11 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
             if (seed_mtp) mtp_kv_valid = true;
             pos += chunk;
             if (eff_prefix_cache && !is_last_in_seg && !seg_ced) {
-                eng.save_kv_snapshot(prompt_ids, pos, mtp_kv_valid, false);
+                eng.save_kv_snapshot(prompt_ids, pos, mtp_kv_valid, false, img_sigs_ptr);
             }
         }
         if (seg.save_snap && pos > 0) {
-            eng.save_kv_snapshot(prompt_ids, pos, is_final_seg ? mtp_kv_valid : false, seg.pinned);
+            eng.save_kv_snapshot(prompt_ids, pos, is_final_seg ? mtp_kv_valid : false, seg.pinned, img_sigs_ptr);
         }
     }
     if (pos < total_prompt) {
@@ -974,13 +988,28 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
         if (dp != std::string::npos) {
             if (dp > 0) {
                 std::string before = pending_content.substr(0, dp);
-                st.content += before;
-                if (on_piece) on_piece(before, false);
+                bool has_non_ws = !st.content.empty();
+                if (!has_non_ws) {
+                    for (unsigned char ch : before) {
+                        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') { has_non_ws = true; break; }
+                    }
+                }
+                if (has_non_ws) {
+                    st.content += before;
+                    if (on_piece) on_piece(before, false);
+                }
             }
             dsml_raw = pending_content.substr(dp);
             pending_content.clear();
             in_dsml = true;
             return;
+        }
+        if (st.content.empty()) {
+            bool all_ws = true;
+            for (unsigned char ch : pending_content) {
+                if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') { all_ws = false; break; }
+            }
+            if (all_ws) return;
         }
         size_t hold = partial_dsml_open_suffix(pending_content);
         size_t avail = pending_content.size() - hold;
@@ -1523,7 +1552,7 @@ static GenStats run_generate(ds41::DS41Engine& eng, const ds41::BPETokenizer& to
     // Save end-of-generation snapshot so next turn reuses BOTH prompt AND assistant response!
     // Never cache a degenerate repetition-loop tail into the KV pool.
     if (use_prefix_cache && !loop_broken && history.size() == size_t(pos) && pos > prompt_ids.size()) {
-        eng.save_kv_snapshot(history, pos, mtp_kv_valid);
+        eng.save_kv_snapshot(history, pos, mtp_kv_valid, false, img_sigs_ptr);
     }
 
     st.decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
@@ -1555,12 +1584,13 @@ static std::string canonical_tool_key(const std::string& raw) {
     norm.reserve(raw.size());
     bool prev_us = false;
     for (unsigned char ch : raw) {
-        if (ch == '_' || ch == '.' || ch == '/' || ch == '-') {
-            if (!prev_us && !norm.empty()) norm.push_back('_');
-            prev_us = true;
-        } else {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
             norm.push_back((char)std::tolower(ch));
             prev_us = false;
+        } else {
+            // Treat _, ., /, -, ~, whitespace, and non-ASCII bytes (e.g. 搜索) as separators!
+            if (!prev_us && !norm.empty()) norm.push_back('_');
+            prev_us = true;
         }
     }
     while (!norm.empty() && norm.back() == '_') norm.pop_back();
@@ -1653,6 +1683,52 @@ static void reconcile_declared_tool_calls(std::vector<ds41::ToolCallItem>& calls
             if (suf_hits == 1) { tc.name = suf_match; continue; }
         }
 
+        // 3b. Unambiguous single-tool MCP server match (e.g. mcp__vattel_legal_搜索_placeholder / mcp_legal_placeholder / mcp_attel_document_placeholder)
+        if (ck.rfind("mcp_", 0) == 0 && ck.size() >= 8) {
+            std::vector<std::string> cparts;
+            for (size_t i = 0; i < ck.size(); ) {
+                size_t j = ck.find('_', i);
+                if (j == std::string::npos) j = ck.size();
+                if (j > i) cparts.push_back(ck.substr(i, j - i));
+                i = (j < ck.size()) ? (j + 1) : ck.size();
+            }
+            auto has_tok = [&](const std::string& w) -> bool {
+                for (const auto& p : cparts) if (p == w) return true;
+                return false;
+            };
+            int srv_hits = 0;
+            std::string srv_match;
+            for (const auto& d : declared) {
+                if (d.rfind("mcp__", 0) != 0) continue;
+                size_t sep = d.find("__", 5);
+                if (sep == std::string::npos) continue;
+                std::string srv = canonical_tool_key(d.substr(5, sep - 5));
+                std::string short_srv = (srv.rfind("vattel_", 0) == 0 && srv.size() > 7) ? srv.substr(7) : srv;
+                bool matched_srv = (ck.find("_" + srv + "_") != std::string::npos) ||
+                                   (ck.size() > srv.size() + 1 && ck.compare(ck.size() - srv.size() - 1, srv.size() + 1, "_" + srv) == 0) ||
+                                   (short_srv.size() >= 4 && has_tok(short_srv));
+                if (matched_srv) { ++srv_hits; srv_match = d; }
+            }
+            if (srv_hits == 1) { tc.name = srv_match; continue; }
+
+            // 3c. Unambiguous trailing action sub-suffix (e.g. mcp_..._official_law -> mcp__vattel_legal__search_official_law)
+            if (cparts.size() >= 3) {
+                std::string tail2 = cparts[cparts.size() - 2] + "_" + cparts[cparts.size() - 1];
+                if (tail2.size() >= 8 && cparts.back() != "placeholder") {
+                    int t_hits = 0;
+                    std::string t_match;
+                    std::string tsuf = "_" + tail2;
+                    for (const auto& d : declared) {
+                        std::string dk = canonical_tool_key(d);
+                        if (dk.size() > tsuf.size() && dk.compare(dk.size() - tsuf.size(), tsuf.size(), tsuf) == 0) {
+                            ++t_hits; t_match = d;
+                        }
+                    }
+                    if (t_hits == 1) { tc.name = t_match; continue; }
+                }
+            }
+        }
+
         // 4. Unambiguous bounded edit-distance <= 2 match (handles 1-2 char drops like mcp_attel_legal_search_...)
         if (ck.size() >= 10) {
             int best_d = 3, second_d = 3;
@@ -1691,8 +1767,17 @@ static std::string build_tool_calls_json(const std::vector<ds41::ToolCallItem>& 
 }
 
 // ============================================================================
-// Multimodal Image Span Preparation + OpenAI Responses API (/v1/responses)
+// Multimodal Image Span Preparation + 16-entry Encoded Vision Cache + Responses API
 // ============================================================================
+static uint64_t fnv1a_hash64(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= uint64_t(c);
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
 static bool prepare_multimodal_prompt(
     ds41::DS41Engine& eng,
     const std::vector<int32_t>& raw_ids,
@@ -1710,22 +1795,52 @@ static bool prepare_multimodal_prompt(
         err = "vision tower is not loaded";
         return false;
     }
-    std::vector<ds41::PreprocessedImage> pre(image_urls.size());
-    for (size_t i = 0; i < image_urls.size(); ++i) {
-        if (!ds41::VisionEncoder::decode_url_to_patches(image_urls[i], pre[i], err)) {
-            return false;
-        }
-    }
+    struct CachedVisionEntry {
+        uint64_t hash = 0;
+        std::string url;
+        ds41::EncodedImageSpan span;
+    };
+    static std::vector<CachedVisionEntry> vision_cache;
+    constexpr size_t MAX_VISION_CACHE = 24;
+
     out_ids.clear();
     out_ids.reserve(raw_ids.size() + image_urls.size() * 512);
     size_t img_idx = 0;
     for (int32_t tid : raw_ids) {
-        if (tid == 129264 && img_idx < pre.size()) {
-            ds41::EncodedImageSpan span;
+        if (tid == 129264 && img_idx < image_urls.size()) {
+            const std::string& url = image_urls[img_idx];
+            uint64_t h = fnv1a_hash64(url);
             uint32_t start_pos = (uint32_t)out_ids.size();
-            if (!eng.vision.encode_image_span(eng.mtl, pre[img_idx], start_pos, span)) {
-                err = "vision encode failed";
-                return false;
+            ds41::EncodedImageSpan span;
+            bool hit = false;
+            for (size_t ci = 0; ci < vision_cache.size(); ++ci) {
+                if (vision_cache[ci].hash == h && vision_cache[ci].url == url) {
+                    span = vision_cache[ci].span;
+                    span.start_pos = start_pos;
+                    span.content_hash = h;
+                    if (ci + 1 < vision_cache.size()) {
+                        auto tmp = std::move(vision_cache[ci]);
+                        vision_cache.erase(vision_cache.begin() + (ptrdiff_t)ci);
+                        vision_cache.push_back(std::move(tmp));
+                    }
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) {
+                ds41::PreprocessedImage pre;
+                if (!ds41::VisionEncoder::decode_url_to_patches(url, pre, err)) {
+                    return false;
+                }
+                if (!eng.vision.encode_image_span(eng.mtl, pre, start_pos, span)) {
+                    err = "vision encode failed";
+                    return false;
+                }
+                span.content_hash = h;
+                if (vision_cache.size() >= MAX_VISION_CACHE) {
+                    vision_cache.erase(vision_cache.begin());
+                }
+                vision_cache.push_back(CachedVisionEntry{h, url, span});
             }
             for (uint32_t k = 0; k < span.n_tokens; ++k) out_ids.push_back(129264);
             out_spans.push_back(std::move(span));

@@ -2041,11 +2041,27 @@ int32_t DS41Engine::sample_logits(uint32_t slot, float temperature, float top_p,
     return arm64_sample_top_p(lg, 129280u, temperature, top_p, &rng_state);
 }
 
-void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len, bool mtp_seeded, bool pinned) {
+static bool extract_img_prefix_sigs(const std::vector<ImageSpanSig>* img_sigs, uint32_t len,
+                                    std::vector<ImageSpanSig>& out) {
+    out.clear();
+    if (!img_sigs || img_sigs->empty()) return true;
+    for (const auto& sp : *img_sigs) {
+        if (sp.start_pos >= len) continue;
+        if (sp.start_pos + sp.n_tokens > len) return false; // boundary straddles an image span
+        out.push_back(sp);
+    }
+    return true;
+}
+
+void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len, bool mtp_seeded, bool pinned,
+                                  const std::vector<ImageSpanSig>* img_sigs) {
     if (len == 0 || len > seq.size()) return;
+    std::vector<ImageSpanSig> prefix_imgs;
+    if (!extract_img_prefix_sigs(img_sigs, len, prefix_imgs)) return;
     @autoreleasepool {
         KVSnapshot snap;
         snap.tokens.assign(seq.begin(), seq.begin() + len);
+        snap.img_sigs = std::move(prefix_imgs);
         snap.win_kv.resize(size_t(cfg.num_layers) * 128u * 512u);
         for (int i = 0; i < cfg.num_layers; ++i) {
             std::memcpy(snap.win_kv.data() + size_t(i) * 128u * 512u,
@@ -2091,7 +2107,9 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
 
         snap.pinned = pinned;
         for (size_t idx = 0; idx < kv_snapshots.size(); ++idx) {
-            if (kv_snapshots[idx].tokens.size() == snap.tokens.size() && kv_snapshots[idx].tokens == snap.tokens) {
+            if (kv_snapshots[idx].tokens.size() == snap.tokens.size() &&
+                kv_snapshots[idx].tokens == snap.tokens &&
+                kv_snapshots[idx].img_sigs == snap.img_sigs) {
                 snap.pinned = snap.pinned || kv_snapshots[idx].pinned;
                 kv_snapshots.erase(kv_snapshots.begin() + idx);
                 break;
@@ -2140,28 +2158,53 @@ void DS41Engine::save_kv_snapshot(const std::vector<int32_t>& seq, uint32_t len,
     }
 }
 
-uint32_t DS41Engine::find_longest_common_prefix(const std::vector<int32_t>& prompt_ids, uint32_t max_len) const {
+uint32_t DS41Engine::find_longest_common_prefix(const std::vector<int32_t>& prompt_ids, uint32_t max_len,
+                                                const std::vector<ImageSpanSig>* img_sigs) const {
     uint32_t best = 0;
     uint32_t lim_p = std::min<uint32_t>(max_len, (uint32_t)prompt_ids.size());
+    std::vector<ImageSpanSig> p_imgs;
     for (const auto& s : kv_snapshots) {
         uint32_t lim = std::min<uint32_t>(lim_p, (uint32_t)s.tokens.size());
         if (lim <= best) continue;
         uint32_t k = 0;
         while (k < lim && s.tokens[k] == prompt_ids[k]) ++k;
+        if (k <= best) continue;
+        if (img_sigs && !img_sigs->empty()) {
+            // Clamp k so it never crosses a mismatched or straddling image span.
+            uint32_t clamped = k;
+            size_t si = 0;
+            for (const auto& sp : *img_sigs) {
+                if (sp.start_pos >= clamped) break;
+                if (sp.start_pos + sp.n_tokens > clamped) { clamped = sp.start_pos; break; }
+                if (si >= s.img_sigs.size() || !(s.img_sigs[si] == sp)) { clamped = sp.start_pos; break; }
+                ++si;
+            }
+            if (si < s.img_sigs.size() && s.img_sigs[si].start_pos < clamped) {
+                clamped = s.img_sigs[si].start_pos;
+            }
+            k = clamped;
+        } else if (!s.img_sigs.empty()) {
+            if (s.img_sigs[0].start_pos < k) k = s.img_sigs[0].start_pos;
+        }
         if (k > best) best = k;
     }
+    (void)p_imgs;
     return best;
 }
 
-uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids, bool& out_mtp_seeded) {
+uint32_t DS41Engine::restore_best_prefix(const std::vector<int32_t>& prompt_ids, bool& out_mtp_seeded,
+                                         const std::vector<ImageSpanSig>* img_sigs) {
     out_mtp_seeded = false;
     int best_idx = -1;
     uint32_t best_len = 0;
+    std::vector<ImageSpanSig> prefix_imgs;
     for (int idx = 0; idx < (int)kv_snapshots.size(); ++idx) {
         const auto& s = kv_snapshots[idx];
         uint32_t L = (uint32_t)s.tokens.size();
         if (L == 0 || L >= prompt_ids.size() || L <= best_len) continue;
         if (std::memcmp(s.tokens.data(), prompt_ids.data(), L * sizeof(int32_t)) != 0) continue;
+        if (!extract_img_prefix_sigs(img_sigs, L, prefix_imgs)) continue;
+        if (prefix_imgs != s.img_sigs) continue;
         best_idx = idx;
         best_len = L;
     }

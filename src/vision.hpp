@@ -27,6 +27,7 @@ struct EncodedImageSpan {
     uint32_t n_tokens = 0;    // n_llm_h * (n_llm_w + 1) + 2
     uint32_t n_llm_h = 0;
     uint32_t n_llm_w = 0;
+    uint64_t content_hash = 0; // FNV-1a hash of source image URL/data for exact KV prefix caching
     id<MTLBuffer> embeds = nil; // [n_tokens, 5120] BF16
 };
 
