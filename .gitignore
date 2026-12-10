@@ -7,3 +7,6 @@ build/
 .DS_Store
 __pycache__/
 *.pyc
+tests/reliability/protocol-server
+tests/reliability/protocol-server.cpp
+tests/reliability/protocol-server.dSYM/

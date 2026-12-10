@@ -1,4 +1,5 @@
 #pragma once
+#include "tokenizer_split.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -7,6 +8,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <queue>
 
 namespace ds41 {
 
@@ -42,7 +44,11 @@ struct BPETokenizer {
     int32_t think_end_id = 128822;
     int32_t dsml_id = 128825;
 
-    std::vector<std::pair<std::string, int32_t>> match_specials;
+    struct SpecialNode {
+        std::unordered_map<unsigned char, size_t> next;
+        int32_t id = -1;
+    };
+    std::vector<SpecialNode> special_trie;
 
     bool init(const std::string& bin_path) {
         FILE* f = std::fopen(bin_path.c_str(), "rb");
@@ -96,113 +102,132 @@ struct BPETokenizer {
         think_end_id   = find_sp("</think>", 128822);
         dsml_id        = find_sp("｜DSML｜", 128825);
 
-        match_specials = {
-            {"<｜begin▁of▁sentence｜>", bos_id},
-            {"<｜end▁of▁sentence｜>", eos_id},
-            {"<｜System｜>", system_id},
-            {"<｜User｜>", user_id},
-            {"<｜Assistant｜>", assistant_id},
-            {"<think>", think_start_id},
-            {"</think>", think_end_id},
-            {"｜DSML｜", dsml_id},
-            {"<｜deepseek_image｜>", 129264},
-        };
+        special_trie.clear();
+        special_trie.emplace_back();
+        for (const auto& special : specials) {
+            size_t node = 0;
+            for (unsigned char c : special.first) {
+                auto entry = special_trie[node].next.emplace(c, special_trie.size());
+                size_t next = entry.first->second;
+                if (entry.second) special_trie.emplace_back();
+                node = next;
+            }
+            special_trie[node].id = special.second;
+        }
         return true;
     }
 
     void bpe_chunk(std::string_view chunk, std::vector<int32_t>& out) const {
         if (chunk.empty()) return;
-        std::vector<int32_t> syms;
-        syms.reserve(chunk.size());
-        for (unsigned char c : chunk) syms.push_back(byte_to_id[c]);
-
-        while (syms.size() >= 2) {
-            uint32_t best_rank = UINT32_MAX;
-            int32_t best_id = -1;
-            size_t best_pos = 0;
-            for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                uint64_t key = (uint64_t(uint32_t(syms[i])) << 32) | uint32_t(syms[i + 1]);
-                auto it = merges.find(key);
-                if (it != merges.end() && it->second.rank < best_rank) {
-                    best_rank = it->second.rank;
-                    best_id = it->second.id;
-                    best_pos = i;
+        if (chunk.size() <= 64) {
+            std::vector<int32_t> syms;
+            syms.reserve(chunk.size());
+            for (unsigned char c : chunk) syms.push_back(byte_to_id[c]);
+    
+            while (syms.size() >= 2) {
+                uint32_t best_rank = UINT32_MAX;
+                int32_t best_id = -1;
+                size_t best_pos = 0;
+                for (size_t i = 0; i + 1 < syms.size(); ++i) {
+                    uint64_t key = (uint64_t(uint32_t(syms[i])) << 32) | uint32_t(syms[i + 1]);
+                    auto it = merges.find(key);
+                    if (it != merges.end() && it->second.rank < best_rank) {
+                        best_rank = it->second.rank;
+                        best_id = it->second.id;
+                        best_pos = i;
+                    }
                 }
+                if (best_rank == UINT32_MAX) break;
+                syms[best_pos] = best_id;
+                syms.erase(syms.begin() + best_pos + 1);
             }
-            if (best_rank == UINT32_MAX) break;
-            syms[best_pos] = best_id;
-            syms.erase(syms.begin() + best_pos + 1);
+            out.insert(out.end(), syms.begin(), syms.end());
+            return;
         }
-        out.insert(out.end(), syms.begin(), syms.end());
+        // Long pieces use an indexed linked list and a heap of adjacent pairs.
+        // Original byte positions remain ordered after removal, so (rank,left)
+        // preserves the scan algorithm's exact lowest-rank/leftmost tie rule.
+        const size_t none = chunk.size();
+        struct Node {
+            int32_t id;
+            size_t previous, next, version = 0;
+            bool alive = true;
+        };
+        struct Pair {
+            uint32_t rank;
+            size_t left, version;
+            int32_t merged_id;
+        };
+        struct Later {
+            bool operator()(const Pair& a, const Pair& b) const {
+                return a.rank != b.rank ? a.rank > b.rank : a.left > b.left;
+            }
+        };
+        std::vector<Node> nodes;
+        nodes.reserve(chunk.size());
+        for (size_t i = 0; i < chunk.size(); ++i)
+            nodes.push_back(Node{byte_to_id[(unsigned char)chunk[i]], i ? i-1 : none,
+                                 i+1 < chunk.size() ? i+1 : none});
+        std::priority_queue<Pair, std::vector<Pair>, Later> pairs;
+        auto offer = [&](size_t left) {
+            if (left == none || !nodes[left].alive || nodes[left].next == none) return;
+            const auto& node = nodes[left];
+            uint64_t key = (uint64_t(uint32_t(node.id)) << 32) | uint32_t(nodes[node.next].id);
+            auto found = merges.find(key);
+            if (found != merges.end() && found->second.rank != UINT32_MAX)
+                pairs.push(Pair{found->second.rank, left, node.version, found->second.id});
+        };
+        for (size_t i = 0; i < nodes.size(); ++i) offer(i);
+        while (!pairs.empty()) {
+            Pair pair = pairs.top();
+            pairs.pop();
+            auto& left = nodes[pair.left];
+            if (!left.alive || left.version != pair.version || left.next == none) continue;
+            size_t right = left.next, before = left.previous, after = nodes[right].next;
+            left.id = pair.merged_id;
+            left.next = after;
+            ++left.version;
+            nodes[right].alive = false;
+            if (after != none) nodes[after].previous = pair.left;
+            // Only these two adjacent pairs changed. Invalidate old heap entries
+            // even when a synthetic merge table produces the same token ID.
+            if (before != none) ++nodes[before].version;
+            offer(before);
+            offer(pair.left);
+        }
+        for (size_t i = 0; i != none; i = nodes[i].next) out.push_back(nodes[i].id);
     }
 
     void encode_plain(std::string_view text, std::vector<int32_t>& out) const {
-        size_t i = 0, n = text.size();
-        while (i < n) {
-            unsigned char c = (unsigned char)text[i];
-            if (c >= '0' && c <= '9') {
-                size_t j = i;
-                while (j < n && j - i < 3 && text[j] >= '0' && text[j] <= '9') ++j;
-                bpe_chunk(text.substr(i, j - i), out);
-                i = j;
-            } else if (c == '\r' || c == '\n') {
-                size_t j = i + 1;
-                while (j < n && (text[j] == '\r' || text[j] == '\n')) ++j;
-                bpe_chunk(text.substr(i, j - i), out);
-                i = j;
-            } else if (c == ' ' || c == '\t') {
-                size_t j = i + 1;
-                if (j < n && (((unsigned char)text[j] >= 'A' && (unsigned char)text[j] <= 'Z') ||
-                              ((unsigned char)text[j] >= 'a' && (unsigned char)text[j] <= 'z') ||
-                              (unsigned char)text[j] >= 0x80)) {
-                    while (j < n && (((unsigned char)text[j] >= 'A' && (unsigned char)text[j] <= 'Z') ||
-                                     ((unsigned char)text[j] >= 'a' && (unsigned char)text[j] <= 'z') ||
-                                     (unsigned char)text[j] >= 0x80)) ++j;
-                } else {
-                    while (j < n && (text[j] == ' ' || text[j] == '\t')) ++j;
-                }
-                bpe_chunk(text.substr(i, j - i), out);
-                i = j;
-            } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0x80) {
-                size_t j = i + 1;
-                while (j < n && (((unsigned char)text[j] >= 'A' && (unsigned char)text[j] <= 'Z') ||
-                                 ((unsigned char)text[j] >= 'a' && (unsigned char)text[j] <= 'z') ||
-                                 (unsigned char)text[j] >= 0x80)) ++j;
-                bpe_chunk(text.substr(i, j - i), out);
-                i = j;
-            } else {
-                bpe_chunk(text.substr(i, 1), out);
-                ++i;
-            }
-        }
+        for (const auto& part : pretokenize_v41(text)) bpe_chunk(part, out);
     }
 
-    // Special-token-aware encode (matches ｜DSML｜, <｜System｜>, <think>, etc. verbatim!)
+    // Match every configured added token, longest first at each byte position.
     std::vector<int32_t> encode(std::string_view text) const {
         std::vector<int32_t> out;
         out.reserve(text.size() / 3 + 16);
-        size_t pos = 0;
+        size_t pos = 0, plain_start = 0;
         while (pos < text.size()) {
-            size_t best_pos = std::string_view::npos;
-            size_t best_len = 0;
+            size_t node = 0, best_len = 0;
             int32_t best_id = -1;
-            for (const auto& sp : match_specials) {
-                if (sp.second < 0) continue;
-                size_t p = text.find(sp.first, pos);
-                if (p != std::string_view::npos && (best_pos == std::string_view::npos || p < best_pos)) {
-                    best_pos = p;
-                    best_len = sp.first.size();
-                    best_id = sp.second;
+            if (!special_trie.empty()) {
+                for (size_t end = pos; end < text.size(); ++end) {
+                    auto found = special_trie[node].next.find((unsigned char)text[end]);
+                    if (found == special_trie[node].next.end()) break;
+                    node = found->second;
+                    if (special_trie[node].id >= 0) {
+                        best_len = end - pos + 1;
+                        best_id = special_trie[node].id;
+                    }
                 }
             }
-            if (best_pos == std::string_view::npos) {
-                encode_plain(text.substr(pos), out);
-                break;
-            }
-            if (best_pos > pos) encode_plain(text.substr(pos, best_pos - pos), out);
+            if (best_id < 0) { ++pos; continue; }
+            if (pos > plain_start) encode_plain(text.substr(plain_start, pos-plain_start), out);
             out.push_back(best_id);
-            pos = best_pos + best_len;
+            pos += best_len;
+            plain_start = pos;
         }
+        if (plain_start < text.size()) encode_plain(text.substr(plain_start), out);
         return out;
     }
 
@@ -270,7 +295,24 @@ struct BPETokenizer {
             MergedMsg sm; sm.role = "system"; sm.content = "";
             msgs.push_back(std::move(sm));
         }
-        for (const auto& m : raw_msgs) {
+        std::vector<ChatMessage> ordered_msgs = raw_msgs;
+        for (size_t start = 0; start < ordered_msgs.size(); ++start) {
+            if (ordered_msgs[start].role != "tool") continue;
+            size_t end = start;
+            while (end < ordered_msgs.size() && ordered_msgs[end].role == "tool") ++end;
+            if (start > 0 && ordered_msgs[start-1].role == "assistant") {
+                const auto& calls = ordered_msgs[start-1].tool_calls;
+                auto rank = [&](const ChatMessage& result) {
+                    for (size_t i = 0; i < calls.size(); ++i)
+                        if (!result.tool_call_id.empty() && calls[i].id == result.tool_call_id) return i;
+                    return calls.size();
+                };
+                std::stable_sort(ordered_msgs.begin() + start, ordered_msgs.begin() + end,
+                    [&](const ChatMessage& a, const ChatMessage& b) { return rank(a) < rank(b); });
+            }
+            start = end - 1;
+        }
+        for (const auto& m : ordered_msgs) {
             if (m.role == "tool") {
                 std::string blk = "<tool_result>" + m.content + "</tool_result>";
                 if (!msgs.empty() && msgs.back().role == "user") {
