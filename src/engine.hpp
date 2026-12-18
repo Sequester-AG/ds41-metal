@@ -78,6 +78,7 @@ struct KVSnapshot {
     bool has_mtp_kv = false;
     bool pinned = false;
     std::string disk_path;   // warm or cold tier file holding this snapshot ("" = memory only)
+    uint64_t used = 0;       // seconds since the epoch of the last save or match
 };
 
 struct EngineConfig {
@@ -207,6 +208,7 @@ struct DS41Engine {
     std::string kv_fingerprint;
     bool kv_disk_on = false;
     uint32_t kv_disk_last = 0;   // tokens restored from disk by the most recent prefix lookup
+    uint32_t kv_window_tokens = 0;
     std::mutex kv_disk_mu;
     std::mutex kv_disk_write_mu;
     void kv_disk_init();
