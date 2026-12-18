@@ -4,6 +4,7 @@
 #include "vision.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,7 @@ struct KVSnapshot {
     float r2_sc_st[3][512];
     bool has_mtp_kv = false;
     bool pinned = false;
+    std::string disk_path;   // warm or cold tier file holding this snapshot ("" = memory only)
 };
 
 struct EngineConfig {
@@ -88,6 +90,12 @@ struct EngineConfig {
     bool load_vision = true;
     bool ced_prefill = true;
     uint32_t max_seq_len = 131072;
+    // Prefix KV disk tiers. An empty warm directory disables both tiers.
+    std::string kv_warm_dir;
+    std::string kv_cold_dir;
+    uint64_t kv_warm_bytes = 12ULL << 30;
+    uint64_t kv_cold_bytes = 0;          // 0 = no cap
+    uint32_t kv_cold_after_s = 4u * 60u * 60u;
     uint32_t max_chunk = 8192;
     std::vector<int32_t> shortlist_ids;
 };
@@ -185,6 +193,32 @@ struct DS41Engine {
 
     bool init(const EngineConfig& config);
     void reset_kv();
+
+    // Prefix KV disk tiers: warm on a local SSD, cold on a second directory.
+    struct KvDiskEntry {
+        std::vector<int32_t> tokens;
+        bool has_mtp_kv = false;
+        bool cold = false;
+        std::string path;
+        uint64_t bytes = 0;
+        uint64_t used = 0;   // seconds since the epoch of the last store, load or lookup
+    };
+    std::vector<KvDiskEntry> kv_disk_index;
+    std::string kv_fingerprint;
+    bool kv_disk_on = false;
+    uint32_t kv_disk_last = 0;   // tokens restored from disk by the most recent prefix lookup
+    std::mutex kv_disk_mu;
+    std::mutex kv_disk_write_mu;
+    void kv_disk_init();
+    void kv_disk_scan_dir(const std::string& dir, bool cold);
+    bool kv_disk_serialize(const KVSnapshot& snap, std::vector<uint8_t>& out) const;
+    bool kv_disk_store(KVSnapshot& snap, bool wait);
+    bool kv_disk_load(size_t idx, KVSnapshot& snap);
+    int kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t min_len);
+    void kv_disk_enforce();
+    void kv_disk_spill(KVSnapshot& snap);
+    void kv_disk_flush_all(double budget_s);
+    void kv_disk_drain(double budget_s);
 
     // Forward M tokens starting at start_pos.
     // If return_all_logits is true (M<=12), computes logits+argmax for all M tokens in b_logits/b_argmax.

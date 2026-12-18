@@ -2149,6 +2149,9 @@ static std::string build_responses_json(
            "\",\"usage\":" + std::string(ubuf) + "}";
 }
 
+static std::atomic<int> g_kv_stop{0};
+static void kv_on_stop_signal(int sig) { g_kv_stop.store(sig); }
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::signal(SIGPIPE, SIG_IGN);
@@ -2177,6 +2180,11 @@ int main(int argc, char** argv) {
                             "  --api-key-file <path>  Read Bearer API key from file\n"
                             "  --model-alias <id>     Extra model ID advertised in /v1/models (repeatable)\n"
                             "  --max-seq-len <N>      Max context length (default: 131072)\n"
+                            "  --kv-warm-dir <path>   Warm tier for prefix KV snapshots on a local SSD (default: off)\n"
+                            "  --kv-cold-dir <path>   Cold tier for prefix KV snapshots on other storage (default: off)\n"
+                            "  --kv-warm-mb <N>       Warm tier cap in MiB (default: 12288)\n"
+                            "  --kv-cold-mb <N>       Cold tier cap in MiB, 0 for no cap (default: 0)\n"
+                            "  --kv-cold-after-s <N>  Idle seconds before a warm entry moves to cold (default: 14400)\n"
                             "  --num-layers <N>       Override layer count (default: 40)\n"
                             "  --no-mtp               Disable DSpark MTP speculative decoding\n"
                             "  --no-ced               Disable CED prefill skip\n"
@@ -2197,6 +2205,11 @@ int main(int argc, char** argv) {
             }
             else if (a == "--num-layers" && i + 1 < argc) cfg.num_layers = std::atoi(argv[++i]);
             else if (a == "--max-seq-len" && i + 1 < argc) cfg.max_seq_len = (uint32_t)std::atoi(argv[++i]);
+            else if (a == "--kv-warm-dir" && i + 1 < argc) cfg.kv_warm_dir = argv[++i];
+            else if (a == "--kv-cold-dir" && i + 1 < argc) cfg.kv_cold_dir = argv[++i];
+            else if (a == "--kv-warm-mb" && i + 1 < argc) cfg.kv_warm_bytes = uint64_t(std::max(0, std::atoi(argv[++i]))) << 20;
+            else if (a == "--kv-cold-mb" && i + 1 < argc) cfg.kv_cold_bytes = uint64_t(std::max(0, std::atoi(argv[++i]))) << 20;
+            else if (a == "--kv-cold-after-s" && i + 1 < argc) cfg.kv_cold_after_s = uint32_t(std::max(0, std::atoi(argv[++i])));
             else if (a == "--no-mtp") { use_mtp = false; cfg.load_mtp = false; }
             else if (a == "--no-ced") cfg.ced_prefill = false;
             else if (a == "--model-alias" && i + 1 < argc) model_aliases.push_back(argv[++i]);
@@ -2330,6 +2343,9 @@ int main(int argc, char** argv) {
             std::perror("bind/listen");
             return 1;
         }
+        eng.kv_disk_init();
+        std::signal(SIGTERM, kv_on_stop_signal);
+        std::signal(SIGINT, kv_on_stop_signal);
         std::printf("ds41-metal server ready on http://%s:%d (layers=%d, mtp=%d, ced=%d, max_seq=%u, auth=%d)\n",
                     host.c_str(), port, cfg.num_layers, int(eng.has_mtp && use_mtp), int(cfg.ced_prefill),
                     cfg.max_seq_len, int(!api_key.empty()));
@@ -2579,8 +2595,8 @@ int main(int argc, char** argv) {
                         client.send( ubuf);
                         std::string tc_names;
                         for (size_t ti = 0; ti < st.tool_calls.size(); ++ti) { if (ti) tc_names += ","; tc_names += st.tool_calls[ti].name; }
-                        std::printf("[req] api=chat stream=1 id=%s prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu(%s) decl=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
-                                    req_id.c_str(), st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(), tc_names.c_str(), creq.tool_names.size(),
+                        std::printf("[req] api=chat stream=1 id=%s prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu(%s) decl=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
+                                    req_id.c_str(), st.prompt_tokens, st.cached_tokens, eng.kv_disk_last, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(), tc_names.c_str(), creq.tool_names.size(),
                                     wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
                                     st.mtp_cycles, st.copy_cycles, st.m1_steps);
                         std::fflush(stdout);
@@ -2615,8 +2631,8 @@ int main(int argc, char** argv) {
                         std::string j = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion\",\"model\":\"" + model_esc + "\",\"choices\":[{\"index\":0,\"message\":" + msg_json + ",\"finish_reason\":\"" + st.finish_reason + "\"}]," + std::string(ubuf) + "}";
                         std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(j.size()) + "\r\n\r\n" + j;
                         client.send( resp);
-                        std::printf("[req] api=chat stream=0 prompt=%d cached=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
-                                    st.prompt_tokens, st.cached_tokens, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
+                        std::printf("[req] api=chat stream=0 prompt=%d cached=%d disk=%d imgs=%zu gen=%d finish=%s tools=%zu wait=%.2fs tok=%.2fs prefill=%.2fs decode=%.2fs (%.1f tok/s, mtp=%d copy=%d m1=%d)\n",
+                                    st.prompt_tokens, st.cached_tokens, eng.kv_disk_last, image_spans.size(), st.completion_tokens, st.finish_reason.c_str(), st.tool_calls.size(),
                                     wait_s, tok_s, st.prefill_s, st.decode_s, st.completion_tokens / std::max(st.decode_s, 1e-6),
                                     st.mtp_cycles, st.copy_cycles, st.m1_steps);
                         std::fflush(stdout);
@@ -2752,12 +2768,20 @@ int main(int argc, char** argv) {
             }
         };
 
-        while (true) {
+        while (g_kv_stop.load() == 0) {
             sockaddr_in cli{};
             socklen_t clen = sizeof(cli);
             int cfd = ::accept(sfd, (sockaddr*)&cli, &clen);
             if (cfd < 0) continue;
             std::thread(handle_client, cfd).detach();
+        }
+        // Graceful stop: while no request is running, write every in-memory prefix
+        // snapshot to the warm tier so the next start reuses them from disk.
+        if (infer_gate.try_lock()) {
+            eng.kv_disk_flush_all(60.0);
+            infer_gate.unlock();
+        } else {
+            std::printf("[kv-disk] stop flush skipped: a request is still running\n");
         }
     }
     return 0;
