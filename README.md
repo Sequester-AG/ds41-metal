@@ -38,6 +38,21 @@ make
 python3 scripts/prepare_assets.py --model-dir /path/to/DeepSeek-V4.1-Flash-FP8
 
 # 3. Serve OpenAI Chat Completions + Responses API (131K context, native Vision & DSML Tools)
+
+## Prefix KV disk tiers (optional)
+
+The engine keeps reusable prefix KV snapshots in GPU memory (32 slots, 36 GiB, at most 8 pinned) and loses them on every restart. Two optional flags persist them:
+
+```
+--kv-warm-dir <path>     warm tier on a local SSD; enabling it also saves the hot pool on a graceful stop and on eviction
+--kv-warm-mb <N>         warm tier cap in MiB (default: 12288); least recently used entries are deleted first
+--kv-cold-dir <path>     cold tier on other storage; warm entries idle for longer than --kv-cold-after-s move there
+--kv-cold-mb <N>         cold tier cap in MiB, 0 for no cap (default: 0)
+--kv-cold-after-s <N>    idle seconds before a warm entry moves to cold (default: 14400)
+```
+
+A stored entry is about 3.2 KB per prompt token plus 5.6 MB of fixed state. A file is used only when the new prompt is longer than the entry, matches it token for token from position 0, and carries the same fingerprint of weights, tokenizer and KV-source layout; damaged, truncated or foreign files are ignored. Snapshots that contain images stay in memory only. Every store, load, move and promotion prints one `[kv-disk]` line, and each request log line carries `disk=<tokens restored from a file>`.
+
 ./build/ds41-server \
   --model-dir /path/to/DeepSeek-V4.1-Flash-FP8 \
   --host 0.0.0.0 \
