@@ -186,6 +186,22 @@ uint64_t kv_file_bytes(const KvFileHeader& h, int num_layers) {
 }
 
 // Caps and tier moves. The caller holds kv_disk_mu.
+// Move one cold entry back to the warm tier when it fits. The caller holds the lock.
+bool kv_promote_locked(std::vector<DS41Engine::KvDiskEntry>& index, const EngineConfig& cfg, size_t idx) {
+    auto& e = index[idx];
+    if (!e.cold || cfg.kv_cold_dir.empty()) return false;
+    uint64_t warm = 0;
+    for (const auto& o : index)
+        if (!o.cold) warm += o.bytes;
+    if (warm + e.bytes > cfg.kv_warm_bytes) return false;
+    const std::string dst = cfg.kv_warm_dir + "/" + kv_basename(e.path);
+    if (!kv_move_file(e.path, dst)) return false;
+    std::printf("[kv-disk] promoted to warm: %s\n", kv_basename(dst).c_str());
+    e.cold = false;
+    e.path = dst;
+    return true;
+}
+
 void kv_enforce_locked(std::vector<DS41Engine::KvDiskEntry>& index, const EngineConfig& cfg) {
     const uint64_t now = kv_now_s();
     uint64_t warm = 0, cold = 0;
@@ -200,15 +216,13 @@ void kv_enforce_locked(std::vector<DS41Engine::KvDiskEntry>& index, const Engine
         warm -= e.bytes;
         cold += e.bytes;
     }
-    for (auto& e : index) {
-        if (!e.cold || now - e.used > 60u || warm + e.bytes > cfg.kv_warm_bytes) continue;
-        const std::string dst = cfg.kv_warm_dir + "/" + kv_basename(e.path);
-        if (!kv_move_file(e.path, dst)) continue;
-        std::printf("[kv-disk] promoted to warm: %s\n", kv_basename(dst).c_str());
-        e.cold = false;
-        e.path = dst;
-        cold -= e.bytes;
-        warm += e.bytes;
+    for (size_t i = 0; i < index.size(); ++i) {
+        // Promote only what would not be moved to cold again right away.
+        if (!index[i].cold || now - index[i].used >= cfg.kv_cold_after_s) continue;
+        if (kv_promote_locked(index, cfg, i)) {
+            cold -= index[i].bytes;
+            warm += index[i].bytes;
+        }
     }
     for (int pass = 0; pass < 2; ++pass) {
         const bool is_cold = pass == 1;
@@ -2553,6 +2567,7 @@ void DS41Engine::kv_disk_scan_dir(const std::string& dir, bool cold) {
 void DS41Engine::kv_disk_init() {
     kv_disk_last = 0;
     if (cfg.kv_warm_dir.empty()) return;
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);   // tier lines must reach the log file at once, in order
     if (!kv_make_dirs(cfg.kv_warm_dir)) {
         std::printf("[kv-disk] warm dir unavailable, tiers off: %s\n", cfg.kv_warm_dir.c_str());
         return;
@@ -2567,8 +2582,14 @@ void DS41Engine::kv_disk_init() {
     for (int s = 0; s < 4; ++s)
         layout += "|" + std::to_string(kv_src_layers[s]) + ":" + std::to_string(layers[size_t(kv_src_layers[s])].compress_ratio);
     layout += "|512|128|" + std::to_string(kv_window_tokens);
-    kv_fingerprint = kv_digest_bytes((kv_digest_file(cfg.model_dir + "/config.json") + kv_digest_file(cfg.model_dir + "/tokenizer_config.json") + layout).c_str(),
-                                     64 + 64 + layout.size());
+    // Identity of what produced the KV: the layout, then the tokenizer, the engram tables
+    // and whatever config files the model directory carries. A missing file is a dash.
+    std::string fp_in = layout;
+    for (const char* kv_name : {"/tokenizer.bin", "/engram_tables.bin", "/config.json", "/tokenizer_config.json"}) {
+        const std::string d = kv_digest_file(cfg.model_dir + kv_name);
+        fp_in += std::string("|") + (d.empty() ? std::string("-") : d);
+    }
+    kv_fingerprint = kv_digest_bytes(fp_in.data(), fp_in.size());
     kv_disk_on = true;
     kv_disk_scan_dir(cfg.kv_warm_dir, false);
     if (!cfg.kv_cold_dir.empty()) {
@@ -2729,9 +2750,11 @@ bool DS41Engine::kv_disk_store(KVSnapshot& snap, bool wait) {
         std::lock_guard<std::mutex> w(kv_disk_write_mu);
         finish(body());
     } else {
+        ++kv_disk_inflight;
         std::thread([this, body = std::move(body), finish = std::move(finish)]() mutable {
             std::lock_guard<std::mutex> w(this->kv_disk_write_mu);
             finish(body());
+            --this->kv_disk_inflight;
         }).detach();
     }
     return true;
@@ -2801,8 +2824,9 @@ bool DS41Engine::kv_disk_load(size_t idx, KVSnapshot& snap) {
         std::lock_guard<std::mutex> lk(kv_disk_mu);
         kv_disk_index[idx].used = kv_now_s();
     }
-    std::printf("[kv-disk] loaded %u tokens, %.1f MiB from %s: %s\n", h.n_tokens, double(e.bytes) / 1048576.0, e.cold ? "cold" : "warm",
-                kv_basename(e.path).c_str());
+    std::printf("[kv-disk] loaded %u tokens, %.1f MiB from %s: %s%s\n", h.n_tokens, double(e.bytes) / 1048576.0,
+                kv_disk_hit_cold ? "cold" : "warm", kv_basename(e.path).c_str(),
+                kv_disk_hit_cold && !e.cold ? " (promoted to warm)" : "");
     return true;
 }
 
@@ -2818,7 +2842,12 @@ int DS41Engine::kv_disk_find(const std::vector<int32_t>& prompt_ids, uint32_t mi
         best = int(i);
         best_len = e.tokens.size();
     }
-    if (best >= 0) kv_disk_index[size_t(best)].used = kv_now_s();
+    if (best >= 0) {
+        kv_disk_hit_cold = kv_disk_index[size_t(best)].cold;
+        kv_disk_index[size_t(best)].used = kv_now_s();
+        // A cold entry that was just used goes back to the warm tier at once, when it fits.
+        kv_promote_locked(kv_disk_index, cfg, size_t(best));
+    }
     return best;
 }
 
@@ -2826,6 +2855,15 @@ void DS41Engine::kv_disk_enforce() {
     if (!kv_disk_on) return;
     std::lock_guard<std::mutex> lk(kv_disk_mu);
     kv_enforce_locked(kv_disk_index, cfg);
+}
+
+void DS41Engine::kv_disk_wait_idle(double budget_s) {
+    const auto t0 = std::chrono::steady_clock::now();
+    while (kv_disk_inflight.load() > 0 &&
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < budget_s)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (kv_disk_inflight.load() > 0)
+        std::printf("[kv-disk] %d background writes still running at exit\n", kv_disk_inflight.load());
 }
 
 void DS41Engine::kv_disk_spill(KVSnapshot& snap) {

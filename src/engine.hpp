@@ -211,6 +211,8 @@ struct DS41Engine {
     uint32_t kv_window_tokens = 0;
     std::mutex kv_disk_mu;
     std::mutex kv_disk_write_mu;
+    std::atomic<int> kv_disk_inflight{0};
+    bool kv_disk_hit_cold = false;
     void kv_disk_init();
     void kv_disk_scan_dir(const std::string& dir, bool cold);
     bool kv_disk_serialize(const KVSnapshot& snap, std::vector<uint8_t>& out) const;
@@ -220,6 +222,7 @@ struct DS41Engine {
     void kv_disk_enforce();
     void kv_disk_spill(KVSnapshot& snap);
     void kv_disk_flush_all(double budget_s);
+    void kv_disk_wait_idle(double budget_s);
     void kv_disk_drain(double budget_s);
 
     // Forward M tokens starting at start_pos.

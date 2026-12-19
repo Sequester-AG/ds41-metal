@@ -2344,8 +2344,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         eng.kv_disk_init();
-        std::signal(SIGTERM, kv_on_stop_signal);
-        std::signal(SIGINT, kv_on_stop_signal);
+        // No SA_RESTART: accept() must return EINTR so the accept loop can end.
+        struct sigaction kv_sa {};
+        kv_sa.sa_handler = kv_on_stop_signal;
+        sigemptyset(&kv_sa.sa_mask);
+        kv_sa.sa_flags = 0;
+        ::sigaction(SIGTERM, &kv_sa, nullptr);
+        ::sigaction(SIGINT, &kv_sa, nullptr);
         std::printf("ds41-metal server ready on http://%s:%d (layers=%d, mtp=%d, ced=%d, max_seq=%u, auth=%d)\n",
                     host.c_str(), port, cfg.num_layers, int(eng.has_mtp && use_mtp), int(cfg.ced_prefill),
                     cfg.max_seq_len, int(!api_key.empty()));
@@ -2778,11 +2783,15 @@ int main(int argc, char** argv) {
         // Graceful stop: while no request is running, write every in-memory prefix
         // snapshot to the warm tier so the next start reuses them from disk.
         if (infer_gate.try_lock()) {
-            eng.kv_disk_flush_all(60.0);
+            eng.kv_disk_flush_all(45.0);
+            eng.kv_disk_wait_idle(15.0);
             infer_gate.unlock();
         } else {
             std::printf("[kv-disk] stop flush skipped: a request is still running\n");
         }
+        std::fflush(stdout);
+        // The helper threads started above outlive main's local objects; leave without destroying them.
+        std::_Exit(0);
     }
     return 0;
 }
